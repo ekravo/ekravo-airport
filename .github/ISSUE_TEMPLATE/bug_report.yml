@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: Version or commit
-      description: The release tag or commit you tested.
+      description: Release tag or commit you tested.
     validations:
       required: true
   - type: dropdown
@@ -33,20 +33,21 @@ body:
     id: expected
     attributes:
       label: What did you expect?
+      description: The behaviour you expected, in one or two sentences.
     validations:
       required: true
   - type: textarea
     id: actual
     attributes:
       label: What happened?
-      description: Include the exact command and the smallest sanitized reproduction you can.
+      description: The exact command plus the smallest sanitized reproduction.
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: OS and architecture, Rust and Node versions, transport (plaintext/TLS), and database setup.
+      description: OS and architecture, Rust and Node versions, transport (plaintext/TLS), database.
     validations:
       required: true
   - type: checkboxes

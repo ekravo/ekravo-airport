@@ -19,14 +19,14 @@ body:
     id: proposal
     attributes:
       label: Proposed solution
-      description: Describe the API, protocol, or operator-facing change you want.
+      description: The API, protocol, or operator-facing change you want.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered
-      description: Workarounds, existing endpoints, or other designs you evaluated.
+      description: Workarounds, existing endpoints, or other designs you tried.
   - type: checkboxes
     id: scope
     attributes:

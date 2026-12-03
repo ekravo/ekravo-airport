@@ -8,25 +8,25 @@
 
 ## Reporting a vulnerability
 
-Please **do not open a public issue** for a suspected vulnerability.
+Do not open a public issue for a suspected vulnerability.
 
-Report it privately to the maintainers through GitHub's private vulnerability
-reporting on `ekravo/ekravo-airport` (Security → Report a vulnerability), or by email to
-`security@ekravo.com` if that is unavailable.
+Report it privately through GitHub's private vulnerability reporting on
+`ekravo/ekravo-airport` (Security → Report a vulnerability). If that route is
+unavailable, email `security@ekravo.com` instead.
 
-Include:
+## What to include
 
 - The affected version or commit.
 - A description of the impact.
 - Reproduction steps or a proof of concept.
 - Any suggested fix.
 
-We aim to acknowledge within three business days and to publish a fix and
-advisory for confirmed issues.
+## What to expect
 
-## Scope
+We aim to acknowledge within three business days. For confirmed issues we
+publish a fix and an advisory.
 
-In scope:
+## In scope
 
 - Authentication and authorization bypasses.
 - Cross-account device or message access.
@@ -35,7 +35,7 @@ In scope:
 - Payload or secret leakage through logs, errors, or URLs.
 - Flaws in the E2EE construction or its interoperability.
 
-Out of scope:
+## Out of scope
 
 - A device that intentionally exposes dangerous events (a remote shell built on
   top of Airport).
