@@ -897,6 +897,57 @@ async fn mailbox_drains_past_the_replay_batch() {
 }
 
 #[tokio::test]
+async fn acknowledgements_do_not_replay_messages_already_in_flight() {
+    // Deliberately use the default `replay_batch` (100): the old ack path only
+    // looked correct when the batch was 1.
+    let server = spawn().await;
+    let (access, _) = register(&server, "duplicate@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Duplicate").await;
+
+    // Queue three messages while the device is offline.
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    for index in 0..3 {
+        send_frame(
+            &mut client,
+            message(
+                &device_id,
+                &format!("duplicate-{index}"),
+                "chat.send",
+                r#"{"text":"queued"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(read_type(&mut client, "ack").await["status"], "queued");
+    }
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let frame = read_type(&mut device, "msg").await;
+        seen.push(frame["msgId"].as_str().expect("msgId").to_string());
+        send_frame(
+            &mut device,
+            json!({ "v": 1, "type": "ack", "msgId": frame["msgId"], "seq": frame["seq"] }),
+        )
+        .await;
+    }
+
+    seen.sort();
+    assert_eq!(seen, ["duplicate-0", "duplicate-1", "duplicate-2"]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), device.next())
+            .await
+            .is_err(),
+        "an acknowledgement must not re-send a message already in flight"
+    );
+}
+
+#[tokio::test]
 async fn acknowledgements_are_scoped_to_one_delivery() {
     let server = spawn().await;
     let (owner, _) = register(&server, "ack-owner@example.com").await;
@@ -1328,4 +1379,68 @@ async fn rate_limits_are_keyed_on_the_rightmost_forwarded_hop() {
     )
     .await;
     assert_eq!(status, 401, "a different peer must not inherit the bucket");
+}
+
+#[tokio::test]
+async fn dropping_a_socket_removes_the_device_from_the_registry() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "cleanup@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Cleanup").await;
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+    assert!(server.state.registry.is_device_online(&device_id));
+
+    drop(device);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = get(&server, "/api/v1/devices", Some(&access)).await;
+        assert_eq!(status, 200);
+        let online = body["devices"][0]["online"].as_bool().unwrap_or(true);
+        if server.state.registry.connection_count() == 0 && !online {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "connection was not cleaned up: count={} online={online}",
+            server.state.registry.connection_count()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(!server.state.registry.is_device_online(&device_id));
+}
+
+#[tokio::test]
+async fn a_replaced_device_socket_does_not_mark_the_device_offline() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "replace@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Replaced").await;
+
+    let first_ticket = ticket(&server, &credential, "device").await;
+    let mut first = connect(&server, &first_ticket).await;
+    read_type(&mut first, "welcome").await;
+
+    let second_ticket = ticket(&server, &credential, "device").await;
+    let mut second = connect(&server, &second_ticket).await;
+    read_type(&mut second, "welcome").await;
+
+    // The superseded socket is told why it is closing, then its guard runs.
+    read_type(&mut first, "replaced").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.state.registry.connection_count() > 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replaced connection did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The old guard must not broadcast offline for a device that is still live.
+    assert!(server.state.registry.is_device_online(&device_id));
+    let (status, body) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"][0]["online"], true);
 }
