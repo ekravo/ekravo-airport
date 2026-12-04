@@ -77,28 +77,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         ))
         .layer(middleware::from_fn(request_timeout));
 
-    let mut router = Router::new()
+    let router = Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/version", get(health::version))
         .nest("/api/v1", api)
         .route("/v1/connect", get(ws::connect));
-
-    if !state.config.trusted_origins.is_empty() {
-        let origins: Vec<HeaderValue> = state
-            .config
-            .trusted_origins
-            .iter()
-            .filter_map(|origin| origin.parse::<HeaderValue>().ok())
-            .collect();
-        router = router.layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::list(origins))
-                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-                .max_age(Duration::from_secs(600)),
-        );
-    }
 
     let security = (
         SetResponseHeaderLayer::overriding(
@@ -140,6 +124,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         ));
+    }
+
+    // CORS goes on last, so it is the outermost layer. Layers applied later
+    // wrap earlier ones, and a `RequestBodyLimitLayer` outside CORS meant an
+    // oversized body got a 413 with no `Access-Control-Allow-Origin`: a browser
+    // SDK saw an opaque CORS failure instead of the `payload_too_large`
+    // envelope. Config validation has already rejected an origin that cannot be
+    // a header value, so nothing is silently dropped here.
+    if !state.config.trusted_origins.is_empty() {
+        let origins: Vec<HeaderValue> = state
+            .config
+            .trusted_origins
+            .iter()
+            .filter_map(|origin| origin.parse::<HeaderValue>().ok())
+            .collect();
+        router = router.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+                .max_age(Duration::from_secs(600)),
+        );
     }
 
     router.with_state(state)

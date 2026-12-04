@@ -109,6 +109,7 @@ Defaults; all configurable.
 | Socket outbound queue | 256 frames |
 | Messages per second per socket | 20, burst 40 |
 | Auth attempts per IP per minute | 10 |
+| WebSocket connection attempts per IP per minute | 600 |
 | Pairing-code, ticket, and grant requests per account per minute | 10 |
 | HTTP API request deadline | 30 seconds |
 | WebSocket write deadline | 10 seconds |

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use airport_protocol::DEFAULT_HEARTBEAT_MS;
+use axum::http::header::HeaderValue;
 use axum::http::uri::Authority;
 
 /// How logs are emitted. JSON is the default in containers.
@@ -63,6 +64,11 @@ pub struct Config {
     /// Separate budget for `/tickets`, so a device reconnecting cannot spend
     /// its owner's login budget and every connection slot can obtain a ticket.
     pub ticket_attempts_per_minute: u32,
+    /// Connection attempts per client IP per minute. `/v1/connect` is the only
+    /// unauthenticated route that writes (it consumes a ticket), so it needs a
+    /// bound of its own; the budget is per IP rather than per account because a
+    /// caller that has not been authenticated yet has no account.
+    pub connect_attempts_per_minute: u32,
     pub allow_registration: bool,
     pub trusted_origins: Vec<String>,
     pub log_format: LogFormat,
@@ -158,6 +164,19 @@ fn validate_origin(name: &'static str, origin: &str) -> Result<(), ConfigError> 
         return Err(ConfigError::invalid(
             name,
             format!("origin `{origin}` is not a literal origin"),
+        ));
+    }
+    // An origin is serialized as ASCII and compared byte for byte. `HeaderValue`
+    // would happily accept the raw UTF-8 bytes of `https://exämple.com`, but no
+    // browser ever sends that, so such an entry can only refuse every request
+    // that carries the real (punycode) origin.
+    if !origin.is_ascii() {
+        return Err(ConfigError::invalid(
+            name,
+            format!(
+                "origin `{origin}` is not ASCII; use its punycode form, which is what a \
+                 browser sends"
+            ),
         ));
     }
     let rest = origin.split_once("://").map(|(_, rest)| rest).unwrap_or("");
@@ -360,6 +379,7 @@ impl Config {
                 "AIRPORT_TICKET_ATTEMPTS_PER_MINUTE",
                 ticket_default,
             )?,
+            connect_attempts_per_minute: parse("AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE", 600)?,
             allow_registration: parse_bool("AIRPORT_ALLOW_REGISTRATION", true)?,
             trusted_origins: parse_origins("AIRPORT_TRUSTED_ORIGINS", Vec::new())?,
             log_format,
@@ -420,6 +440,22 @@ impl Config {
                     format!("must be between {min} and {max}"),
                 ))
             }
+        }
+
+        // `build_router` used to drop an origin that `HeaderValue` rejects, so a
+        // typo started cleanly and then vanished: every cross-origin request was
+        // refused with no diagnostic at all. Startup must fail instead.
+        for origin in &self.trusted_origins {
+            // The shape check is also applied here, not only in `parse_origins`,
+            // so a config built in code cannot carry an origin that is not
+            // ASCII (and therefore not one a browser will ever send).
+            validate_origin("AIRPORT_TRUSTED_ORIGINS", origin)?;
+            HeaderValue::from_str(origin).map_err(|_| {
+                ConfigError::invalid(
+                    "AIRPORT_TRUSTED_ORIGINS",
+                    format!("origin `{origin}` is not a valid HTTP header value"),
+                )
+            })?;
         }
 
         range(
@@ -491,6 +527,12 @@ impl Config {
             1_000_000,
         )?;
         range(
+            "AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE",
+            self.connect_attempts_per_minute as i64,
+            1,
+            1_000_000,
+        )?;
+        range(
             "AIRPORT_MAX_DEVICES_PER_USER",
             self.max_devices_per_user,
             1,
@@ -533,6 +575,7 @@ impl Config {
             message_burst: 100,
             auth_attempts_per_minute: 1000,
             ticket_attempts_per_minute: 80,
+            connect_attempts_per_minute: 600,
             allow_registration: true,
             trusted_origins: Vec::new(),
             log_format: LogFormat::Text,
@@ -601,6 +644,56 @@ mod tests {
         let mut config = Config::dev_defaults();
         config.messages_per_second = 0;
         assert!(config.validate().is_err());
+
+        let mut config = Config::dev_defaults();
+        config.connect_attempts_per_minute = 0;
+        assert!(config.validate().is_err());
+    }
+
+    /// An origin that cannot be an HTTP header value used to be dropped when the
+    /// router was built: the server started cleanly, the entry vanished, and if
+    /// it was the only one every cross-origin request was refused with no
+    /// diagnostic. Startup must fail instead.
+    #[test]
+    fn an_origin_that_cannot_be_a_header_value_is_rejected() {
+        // `HeaderValue` accepts the raw UTF-8 bytes of `https://exämple.com`, but
+        // no browser ever sends that: the punycode form is what arrives.
+        let mut config = Config::dev_defaults();
+        config.trusted_origins = vec!["https://exämple.com".into()];
+        let error = config
+            .validate()
+            .expect_err("a non-ASCII origin must not start");
+        assert!(error.to_string().contains("ASCII"), "{error}");
+
+        // A control character cannot be a header value at all.
+        let mut config = Config::dev_defaults();
+        config.trusted_origins = vec!["https://app.example.com\u{7}".into()];
+        let error = config
+            .validate()
+            .expect_err("a control character must not start");
+        assert!(
+            error.to_string().contains("AIRPORT_TRUSTED_ORIGINS"),
+            "{error}"
+        );
+
+        // The ASCII form is accepted, and it is what a browser sends.
+        let mut config = Config::dev_defaults();
+        config.trusted_origins = vec!["https://app.example.com".into()];
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_non_ascii_trusted_origin_fails_startup() {
+        let secret = "a".repeat(48);
+        let _env = EnvGuard::new(&[
+            ("AIRPORT_JWT_SECRET", secret.as_str()),
+            ("AIRPORT_TRUSTED_ORIGINS", "https://exämple.com"),
+        ]);
+        let error = Config::from_env().expect_err("a non-ASCII origin must fail startup");
+        assert!(
+            error.to_string().contains("AIRPORT_TRUSTED_ORIGINS"),
+            "{error}"
+        );
     }
 
     #[test]

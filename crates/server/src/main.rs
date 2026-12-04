@@ -1,12 +1,20 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use airport_server::config::{Config, LogFormat};
 use airport_server::state::AppState;
 use airport_server::{db, routes, store};
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;
+
+/// How long the HTTP server may take to drain in-flight requests once the
+/// sockets have been told to close. Bounded so a dead peer cannot hang shutdown.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait for socket tasks to unregister and clear presence after the
+/// server stops, before the pool is closed underneath them.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -38,12 +46,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let handle = axum_server::Handle::new();
-    let shutdown = handle.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tracing::info!("shutdown requested");
-        shutdown.graceful_shutdown(Some(Duration::from_secs(10)));
-    });
+    spawn_shutdown_signal(state.clone(), handle.clone());
 
     match &config.tls {
         Some(tls) => {
@@ -70,8 +73,62 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    tracing::info!("Airport stopped accepting connections");
+
+    // The sockets were told to close; give them the same bounded window to
+    // unregister, clear presence, and release their account slots. Without this
+    // the pool could be closed while a guard is still writing `last_seen_at`.
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
+    while state.registry.connection_count() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let remaining = state.registry.connection_count();
+    if remaining > 0 {
+        tracing::warn!(
+            connections = remaining,
+            "connections were still open when the drain deadline expired"
+        );
+    }
+
+    // Fold the write-ahead log into the main file before closing the pool, so a
+    // restart does not begin by recovering a large `-wal`.
+    match db::checkpoint(&state.pool).await {
+        Ok(()) => tracing::info!("write-ahead log checkpointed"),
+        Err(error) => tracing::warn!(error = %error, "could not checkpoint the write-ahead log"),
+    }
+    if tokio::time::timeout(Duration::from_secs(5), state.pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("database pool did not close cleanly before the deadline");
+    }
+
     tracing::info!("Airport stopped");
     Ok(())
+}
+
+/// Close live sockets, then drain the HTTP server.
+///
+/// Order matters: `graceful_shutdown` waits for every connection, and an
+/// upgraded WebSocket connection counts as one. Telling the sockets first means
+/// each sends a close frame and exits, instead of holding the server open until
+/// the deadline and then being dropped without a word.
+fn spawn_shutdown_signal(state: Arc<AppState>, handle: axum_server::Handle<SocketAddr>) {
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown requested; closing live sockets");
+        state.begin_shutdown();
+
+        // The first signal is consumed above, so a second one used to do
+        // nothing at all. Treat it as "stop waiting".
+        tokio::spawn(async {
+            shutdown_signal().await;
+            tracing::warn!("second shutdown signal; exiting immediately");
+            std::process::exit(1);
+        });
+
+        handle.graceful_shutdown(Some(SHUTDOWN_TIMEOUT));
+    });
 }
 
 /// Load configuration from `.env` or an explicit `AIRPORT_ENV_FILE`.

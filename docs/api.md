@@ -289,5 +289,9 @@ consumed, and clients that send no `Origin` (native apps, servers) are allowed.
   throttling keeps a caller from filling the database with unused credentials.
 - `/tickets` and the WebSocket handshake: per account connection cap, in addition
   to the ticket rate limit.
+- `GET /v1/connect`: per client IP, minute window
+  (`AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE`, default 600). The check runs before
+  the ticket is consumed, so a refused attempt never spends a ticket; the
+  handshake is answered with `429`.
 - WebSocket messages: per connection token bucket; exceeding it returns
   `rate_limited` without closing the socket.
