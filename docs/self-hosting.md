@@ -1,9 +1,37 @@
 # Self-hosting Airport
 
 Airport is one Rust binary and one SQLite file. It needs no external database,
-queue, or cloud account.
+queue, or cloud account. This page takes you from an empty checkout to a
+running, backed-up instance. Read the sections in order: each one assumes the
+previous one.
 
-## Configuration location
+## Before you start
+
+You need:
+
+- Rust 1.89 or newer for a source build. That floor is declared in `Cargo.toml`
+  and tested in CI.
+- Docker with Compose v2 for any container recipe. The commands below use
+  `docker compose` (v2) and the v2 project-name convention.
+- `openssl` to generate the JWT secret and, if you terminate TLS in Airport,
+  the certificate.
+- `curl` to verify the listener, and `sqlite3` to take online backups.
+- One decision: **how TLS terminates.** Either a proxy in front of a loopback
+  listener, or Airport's own TLS. Section
+  [Choose how TLS terminates](#choose-how-tls-terminates) is a fork; pick a
+  branch before you run anything in production.
+
+For the development loop, the only requirement is a local instance; this page
+covers deployment, not the inner dev cycle.
+
+## Configure
+
+Airport reads configuration from the environment, or from a file named by
+`AIRPORT_ENV_FILE`. Real environment variables take precedence over the file.
+Every setting is documented in [`.env.example`](../.env.example). The only
+required value is `AIRPORT_JWT_SECRET`; startup fails without it, and a value
+shorter than 32 characters or equal to the development secret published in this
+repository is rejected.
 
 | Deployment | File |
 | --- | --- |
@@ -12,46 +40,66 @@ queue, or cloud account.
 | Any other path | `AIRPORT_ENV_FILE=/absolute/path/to/file` |
 | Platform-as-a-service | Provider environment/secret settings |
 
-Real environment variables take precedence over the file. Every setting is
-documented in [`.env.example`](../.env.example). The only required value is
-`AIRPORT_JWT_SECRET`.
-
 ```bash
 cp .env.example .env
 # dotenvy applies the first declaration, so replace the empty placeholder
-# instead of appending a second AIRPORT_JWT_SECRET line.
-sed -i "s|^AIRPORT_JWT_SECRET=.*|AIRPORT_JWT_SECRET=$(openssl rand -base64 48)|" .env
+# instead of appending a second AIRPORT_JWT_SECRET line. `sed -i.bak` works on
+# both GNU and BSD/macOS sed.
+sed -i.bak "s|^AIRPORT_JWT_SECRET=.*|AIRPORT_JWT_SECRET=$(openssl rand -base64 48)|" .env
+rm -f .env.bak
 chmod 600 .env
 ```
 
 Do not commit `.env`. It is already in `.gitignore`.
 
-## Run from source
+Three values in the copied example deserve a decision before you start the
+server:
 
-Rust 1.89 or newer is required; that floor is declared in `Cargo.toml` and tested
-in CI.
+**Bind address.** `.env.example` ships `AIRPORT_BIND_ADDR` commented out, so the
+compiled default applies: `127.0.0.1:8787`. A plaintext listener that is
+reachable from another host is a deliberate choice, so uncomment the line and
+set `0.0.0.0:8787` only when a TLS-terminating proxy or in-process TLS is in
+front of it. The container images set `0.0.0.0:8787` explicitly, so a container
+works either way. If you bind plaintext to a non-loopback address, Airport logs
+a warning at startup instead of refusing to run.
+
+**Registration.** `AIRPORT_ALLOW_REGISTRATION=true` is shipped on purpose so the
+first account can be created. Create it, then set the value to `false` and
+restart; afterwards only an operator can invite users.
+
+**Rate limits.** The three per-minute budgets in the example are defaults, not
+suggestions; see [Rate limits and 429s](#rate-limits-and-429s) before you raise
+one.
+
+## Run it
+
+Pick one recipe. Each ends in the same verification.
+
+### From source
 
 ```bash
 cargo run --release --locked -p airport-server
 ```
 
-Or build and install:
+Or build once and install the binary:
 
 ```bash
 cargo build --release -p airport-server
 sudo install -m 0755 target/release/airport /usr/local/bin/airport
 ```
 
-Health checks:
+Verify it:
 
 ```bash
 curl -fsS http://127.0.0.1:8787/healthz
 curl -fsS http://127.0.0.1:8787/readyz
+curl -fsS http://127.0.0.1:8787/version
 ```
 
-## Docker
+### Docker
 
-Build and run the image:
+Requires the `.env` from [Configure](#configure): the command below passes it
+with `--env-file`. Without it, pass `-e AIRPORT_JWT_SECRET=…` instead.
 
 ```bash
 docker build -t ekravo-airport:0.1.0 .
@@ -66,8 +114,7 @@ docker run -d --name airport \
 
 The image runs as UID 10001, has a healthcheck, and stores SQLite in
 `/var/lib/airport`. The image already defaults the database to that path; the
-`-e` line makes it explicit and matches Compose. It also works without
-`--env-file` if you pass `-e AIRPORT_JWT_SECRET=…` directly.
+`-e` line makes it explicit and matches Compose.
 
 Confirm the container is actually serving:
 
@@ -82,13 +129,10 @@ The health status is `healthy` only after `/healthz` answers inside the
 container. The first check runs after the 10-second start period.
 
 The image healthcheck defaults to `http://127.0.0.1:8787/healthz`. If Airport
-serves TLS itself, point the probe at the encrypted listener and give it the CA
-that signed the certificate. It verifies the certificate; it never uses `-k`:
-
-```bash
--e AIRPORT_HEALTHCHECK_URL=https://127.0.0.1:8787/healthz \
--e AIRPORT_HEALTHCHECK_CA=/certs/ca.pem
-```
+serves TLS itself, the probe must be pointed at the encrypted listener and given
+the CA that signed the certificate; the complete `docker run` for that case is in
+[Run the container with in-process TLS](#run-the-container-with-in-process-tls).
+The probe verifies the certificate and never uses `-k`.
 
 Restart against the same named volume and confirm state survives:
 
@@ -105,7 +149,8 @@ needed.
 
 A named volume inherits the ownership of `/var/lib/airport` from the image, so it
 is writable by UID 10001 without extra steps. A bind mount does not: give it the
-same owner first.
+same owner first. This variant is not interchangeable with the run above — it
+omits `--restart` and the explicit database URL.
 
 ```bash
 mkdir -p ./airport-data
@@ -125,9 +170,10 @@ missing inside the container.
 
 ### Docker Compose (plaintext)
 
+Requires the `.env` from [Configure](#configure); `docker-compose.yml` reads it
+with `env_file` and fails without it.
+
 ```bash
-cp .env.example .env
-sed -i "s|^AIRPORT_JWT_SECRET=.*|AIRPORT_JWT_SECRET=$(openssl rand -base64 48)|" .env
 docker compose -p airport up -d --build
 docker compose -p airport ps
 docker inspect --format '{{.State.Health.Status}}' airport-airport-1
@@ -146,36 +192,83 @@ same host, or change the mapping in `docker-compose.yml` to `"8787:8787"` if the
 instance is meant to be reached directly. The TLS stack already binds only
 `127.0.0.1:8443`.
 
+The volume names differ between the two flows, which is easy to miss: the bare
+`docker run` above creates `airport-data`, while `docker compose -p airport`
+creates `airport_airport-data`. Running both gives you two empty-looking
+instances.
+
 ```bash
 docker compose -p airport down -v    # stop and delete the volume
 ```
 
-## systemd
+## Choose how TLS terminates
 
-```bash
-sudo useradd --system --home /var/lib/ekravo-airport --shell /usr/sbin/nologin airport
-sudo install -d -o airport -g airport -m 0750 /var/lib/ekravo-airport
-sudo install -d -m 0750 /etc/ekravo-airport
-sudo install -m 0640 -o root -g airport .env.example /etc/ekravo-airport/airport.env
-sudo editor /etc/ekravo-airport/airport.env     # set the secret and database URL
-sudo install -m 0644 deploy/airport.service /etc/systemd/system/airport.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now airport
-sudo systemctl status airport
+Airport supports two shapes. Pick one before exposing the instance; the rest of
+this section is a fork, not a menu.
+
+| Shape | Listener | Who serves the certificate | HSTS |
+| --- | --- | --- | --- |
+| A. Proxy-terminated (recommended) | `127.0.0.1:8787`, plaintext | the proxy | set at the proxy |
+| B. In-process TLS | `AIRPORT_BIND_ADDR`, HTTPS/WSS only | Airport | Airport |
+
+### Option A — TLS at a proxy (recommended)
+
+Keep the default bind (`127.0.0.1:8787`) so the proxy is the only reachable
+listener, and tell Airport a proxy terminates TLS:
+
+```dotenv
+AIRPORT_TRUST_PROXY=true
+AIRPORT_PUBLIC_URL=https://airport.example.com
 ```
 
-Use:
+Caddy:
 
+```caddyfile
+airport.example.com {
+    reverse_proxy 127.0.0.1:8787
+    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+}
 ```
-AIRPORT_DATABASE_URL=sqlite:///var/lib/ekravo-airport/airport.db
+
+Nginx:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name airport.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/airport.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/airport.example.com/privkey.pem;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+    }
+}
 ```
 
-The unit is hardened (`ProtectSystem=strict`, no new privileges, no capabilities,
-only the state directory writable).
+Two things the proxy owns in this shape:
 
-## TLS
+- **HSTS.** Airport adds `Strict-Transport-Security` only when it terminates TLS
+  itself, so behind a proxy the header is absent unless the proxy adds it. Both
+  snippets above do; keep the same `max-age` in both places if you switch.
+- **`X-Forwarded-For`.** It is only honored when `AIRPORT_TRUST_PROXY=true`.
+  Never enable it on a directly exposed instance, or clients can choose their
+  own rate-limit bucket.
 
-### In-process
+An `https://` `AIRPORT_PUBLIC_URL` is refused at startup unless Airport has its
+own TLS (`AIRPORT_TLS_CERT` and `AIRPORT_TLS_KEY`) or `AIRPORT_TRUST_PROXY=true`
+says a proxy terminates it, because otherwise ticket responses would advertise a
+`wss://` URL the process cannot serve.
+
+### Option B — TLS in Airport
 
 ```dotenv
 AIRPORT_TLS_CERT=/etc/ekravo-airport/fullchain.pem
@@ -185,17 +278,27 @@ AIRPORT_PUBLIC_URL=https://airport.example.com
 
 Airport then serves HTTPS and WSS directly on `AIRPORT_BIND_ADDR`. There is no
 plaintext listener and no HTTP-to-HTTPS redirect: a plain `http://` request to
-the TLS port fails the handshake, which is the intended behavior. HSTS is added
-to every response.
+the TLS port fails the handshake, which is the intended behavior. When — and only
+when — Airport terminates TLS itself, `Strict-Transport-Security:
+max-age=31536000; includeSubDomains` is added to every response.
 
 `AIRPORT_PUBLIC_URL` must use `https://` so ticket responses contain `wss://`
 URLs. When it is empty, clients join the ticket's relative path to their own
 base URL, which is also correct for a TLS deployment.
 
+The reference device client, `airport-device`, is not part of the server image or
+the server build. Build it once before the pairing commands below:
+
+```bash
+cargo build --release -p airport-device
+sudo install -m 0755 target/release/airport-device /usr/local/bin/airport-device
+```
+
 #### Local certificates for testing
 
 Generate a private CA and a server certificate for `localhost`. The CA is only
-for your own machine; never distribute its key.
+for your own machine; never distribute its key. These files are reused by the
+container recipe below.
 
 ```bash
 mkdir -p tls
@@ -242,13 +345,15 @@ check revocation. Use the OpenSSL client above, Node, or `curl --ssl-no-revoke`
 for local testing; do not disable verification in production clients.
 
 Pair and run the reference device over the encrypted listener. Both the HTTP API
-and the WebSocket honor the same CA:
+and the WebSocket honor the same CA. `CODE` is the single-use pairing code from
+`POST /api/v1/devices/pairing` (see [HTTP API](api.md)):
 
 ```bash
+CODE=airport_pair_…    # replace with the code you were given
 airport-device pair \
   --server https://localhost:8787 \
   --ca-cert tls/ca.pem \
-  --code airport_pair_… \
+  --code "$CODE" \
   --name "Laptop"
 
 airport-device run --ca-cert tls/ca.pem
@@ -267,40 +372,21 @@ A browser must trust the CA in the operating system or browser store before a
 page can open `wss://localhost:8787`. For production, use a publicly trusted
 certificate (for example from your ACME client) instead of a private CA.
 
-#### Docker with in-process TLS
+#### Run the container with in-process TLS
 
 The container runs as UID 10001, so the mounted certificate, key, CA, and env
-file must be readable by that user. This is the complete flow used for the
-self-hosting check.
-
-Generate a throwaway CA and a server certificate for `localhost` and
-`127.0.0.1`, then build a full chain (leaf first) for the server:
+file must be readable by that user. Reuse the `tls/` directory from
+[Local certificates for testing](#local-certificates-for-testing), then build a
+full chain (leaf first) for the server:
 
 ```bash
-mkdir -p tls
-openssl req -x509 -newkey rsa:2048 -sha256 -days 2 -nodes \
-  -keyout tls/ca-key.pem -out tls/ca.pem \
-  -subj "/CN=Airport Container Test CA" \
-  -addext "basicConstraints=critical,CA:TRUE" \
-  -addext "keyUsage=critical,keyCertSign,cRLSign"
-
-openssl req -new -newkey rsa:2048 -nodes \
-  -keyout tls/server-key.pem -out tls/server.csr \
-  -subj "/CN=localhost" \
-  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
-  -addext "extendedKeyUsage=serverAuth"
-
-openssl x509 -req -in tls/server.csr -CA tls/ca.pem -CAkey tls/ca-key.pem \
-  -CAcreateserial -out tls/server.pem -days 2 -sha256 -copy_extensions copy
-
 cat tls/server.pem tls/ca.pem > tls/server-fullchain.pem
-openssl verify -CAfile tls/ca.pem tls/server.pem
+chmod 0644 tls/ca.pem tls/server-fullchain.pem tls/server-key.pem
 ```
 
-Put the container configuration in a file and make everything readable by the
-container user. `AIRPORT_ENV_FILE` is resolved inside the container, not on the
-host, and an unreadable or missing explicit file now fails startup instead of
-silently falling back to an empty environment.
+Put the container configuration in a file. `AIRPORT_ENV_FILE` is resolved inside
+the container, not on the host, and an unreadable or missing explicit file fails
+startup instead of silently falling back to an empty environment.
 
 ```bash
 JWT_SECRET="$(openssl rand -base64 48)"
@@ -315,7 +401,7 @@ AIRPORT_TRUSTED_ORIGINS=https://app.example.test
 AIRPORT_LOG_FORMAT=json
 EOF
 
-chmod 0644 tls/ca.pem tls/server-fullchain.pem tls/server-key.pem tls/airport.env
+chmod 0644 tls/airport.env
 ```
 
 `AIRPORT_PUBLIC_URL` must be the origin a browser reaches, including the host
@@ -323,8 +409,10 @@ port (`8443` below). That is what produces `wss://localhost:8443/...` in ticket
 responses; using the internal port would make clients dial the wrong port.
 
 The server listens on `8787` inside the container and TLS terminates there. Map
-`8443` on the host to it, mount `/certs` and the env file read-only, and point
-the healthcheck at HTTPS with the CA:
+`8443` on the host to it, mount `/certs` read-only, and read the configuration
+from the same mount. The image never creates `/etc/airport`, so binding a single
+file into it can fail with "are you trying to mount a directory onto a file" on
+older daemons; `/certs` already exists in the run below.
 
 ```bash
 docker build -t ekravo-airport:0.1.0 .
@@ -333,8 +421,7 @@ docker run -d --name airport-tls \
   -p 127.0.0.1:8443:8787 \
   -v airport-tls-data:/var/lib/airport \
   --mount type=bind,source="$PWD/tls",target=/certs,readonly \
-  --mount type=bind,source="$PWD/tls/airport.env",target=/etc/airport/airport.env,readonly \
-  -e AIRPORT_ENV_FILE=/etc/airport/airport.env \
+  -e AIRPORT_ENV_FILE=/certs/airport.env \
   -e AIRPORT_HEALTHCHECK_URL=https://127.0.0.1:8787/healthz \
   -e AIRPORT_HEALTHCHECK_CA=/certs/ca.pem \
   ekravo-airport:0.1.0
@@ -342,9 +429,9 @@ docker run -d --name airport-tls \
 
 On Windows with Git Bash, Docker Desktop needs host paths and `-e` values that
 are not rewritten by MSYS. Use `MSYS_NO_PATHCONV=1` for the `docker run`, and
-replace `$PWD/tls` with `$(cygpath -w "$PWD/tls")` (the same for the env-file
-source). The check above ran on Docker Desktop this way with the certificate
-paths inside the container still absolute Linux paths.
+replace `$PWD/tls` with `$(cygpath -w "$PWD/tls")`. The check above ran on Docker
+Desktop this way with the certificate paths inside the container still absolute
+Linux paths.
 
 Confirm the encrypted listener and the probe:
 
@@ -357,13 +444,15 @@ echo | openssl s_client -connect localhost:8443 -CAfile tls/ca.pem \
 ```
 
 A plaintext request to the TLS port is refused by the handshake, not redirected
-or downgraded. Pair and run the reference device against the mapped port:
+or downgraded. Pair and run the reference device against the mapped port (build
+`airport-device` first, as shown in [Option B](#option-b--tls-in-airport)):
 
 ```bash
+CODE=airport_pair_…    # replace with the code you were given
 airport-device pair \
   --server https://localhost:8443 \
   --ca-cert tls/ca.pem \
-  --code airport_pair_… \
+  --code "$CODE" \
   --name "Laptop"
 
 airport-device run --ca-cert tls/ca.pem
@@ -384,9 +473,15 @@ The `ls` output must show UID `10001` for `airport.db`, `airport.db-shm`, and
 credential, and a message queued while it was offline is replayed (the log says
 `replaying the mailbox`).
 
+#### Compose for in-process TLS
+
 The repository ships `docker-compose.tls.yml` for this stack. It mounts `./tls`
 and `tls/airport.env`, sets `AIRPORT_ENV_FILE`, and points the inherited image
-healthcheck at HTTPS with the CA. Start and check it with exactly:
+healthcheck at HTTPS with the CA. Its env file is mounted at
+`/etc/airport/airport.env` (Compose creates the parent directory), which is why
+the manual `docker run` above uses `/certs/airport.env` instead. Generate
+`tls/ca.pem`, `tls/server-fullchain.pem`, `tls/server-key.pem`, and
+`tls/airport.env` first, then start and check it with exactly:
 
 ```bash
 docker compose -f docker-compose.tls.yml -p airport-tls up -d --build
@@ -398,7 +493,8 @@ docker compose -f docker-compose.tls.yml -p airport-tls logs --tail 8
 docker compose -f docker-compose.tls.yml -p airport-tls exec -T airport ls -ln /var/lib/airport
 ```
 
-Remove it with:
+This stack creates the volume `airport-tls_airport-tls-data`, not the
+`airport-tls-data` used by the manual `docker run`. Remove it with:
 
 ```bash
 docker compose -f docker-compose.tls.yml -p airport-tls down -v
@@ -423,56 +519,72 @@ sudo chown root:airport /etc/ekravo-airport/privkey.pem
 sudo chmod 0640 /etc/ekravo-airport/privkey.pem
 ```
 
-### Reverse proxy (recommended)
+## systemd
 
-Caddy:
+The unit in `deploy/airport.service` expects the binary at
+`/usr/local/bin/airport`, the state directory at `/var/lib/ekravo-airport`, and
+an `EnvironmentFile` at `/etc/ekravo-airport/airport.env`.
 
-```caddyfile
-airport.example.com {
-    reverse_proxy 127.0.0.1:8787
-}
+```bash
+sudo useradd --system --home /var/lib/ekravo-airport --shell /usr/sbin/nologin airport
+sudo install -d -o airport -g airport -m 0750 /var/lib/ekravo-airport
+sudo install -d -m 0750 /etc/ekravo-airport
+sudo install -m 0640 -o root -g airport .env.example /etc/ekravo-airport/airport.env
+sudo editor /etc/ekravo-airport/airport.env     # set the secret and database URL
+sudo install -m 0644 deploy/airport.service /etc/systemd/system/airport.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now airport
+sudo systemctl status airport
 ```
 
-Nginx:
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name airport.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/airport.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/airport.example.com/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:8787;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_read_timeout 3600s;
-    }
-}
-```
-
-Behind a proxy:
+In that file, set at least:
 
 ```dotenv
-AIRPORT_TRUST_PROXY=true
-AIRPORT_PUBLIC_URL=https://airport.example.com
+AIRPORT_JWT_SECRET=<output of openssl rand -base64 48>
+AIRPORT_DATABASE_URL=sqlite:///var/lib/ekravo-airport/airport.db
 ```
 
-`X-Forwarded-For` is only honored when `AIRPORT_TRUST_PROXY=true`. Never enable
-it on a directly exposed instance.
+Leave `AIRPORT_BIND_ADDR` commented out (or set it to `127.0.0.1:8787`) unless a
+proxy or in-process TLS fronts the service, exactly as in
+[Configure](#configure). The unit sets `StateDirectory=ekravo-airport`, which is
+why the state directory exists even before the `install -d` above.
 
-The default bind is `127.0.0.1:8787`, which is what a proxy deployment wants:
-the proxy is the only reachable listener. An `https://` `AIRPORT_PUBLIC_URL`
-is refused at startup unless Airport has its own TLS (`AIRPORT_TLS_CERT` and
-`AIRPORT_TLS_KEY`) or `AIRPORT_TRUST_PROXY=true` says a proxy terminates it,
-because otherwise ticket responses would advertise a `wss://` URL the process
-cannot serve.
+The unit is hardened (`ProtectSystem=strict`, no new privileges, no capabilities,
+only the state directory writable).
 
-## Backups
+## Operate
+
+### Health and readiness
+
+| Endpoint | Use |
+| --- | --- |
+| `GET /healthz` | Liveness; the process is up. Reports `status`, `version`, `uptimeSeconds`, and the live `connections` count |
+| `GET /readyz` | Readiness; runs a real `SELECT COUNT(*)` against SQLite with a 2-second bound. Returns 200 `ready` or 503 `unavailable` with `database is not ready` on error or timeout |
+| `GET /version` | `name`, `version`, and `protocolVersion` |
+
+`/readyz` is deliberately stricter than "the file opens": a truncated file, a
+half-applied schema, or a corrupt database fails the probe instead of answering
+`ok` while every request returns 500.
+
+Logs are JSON by default (`AIRPORT_LOG_FORMAT=json`) and include ids, codes, and
+counts — never payloads or secrets.
+
+### Rate limits and 429s
+
+Three per-minute budgets are enforced, and a client that exceeds one gets `429`:
+
+| Variable | Default | Keyed by | Covers |
+| --- | --- | --- | --- |
+| `AIRPORT_AUTH_ATTEMPTS_PER_MINUTE` | 10 | client IP | Login, registration, refresh/logout, and pairing attempts |
+| `AIRPORT_TICKET_ATTEMPTS_PER_MINUTE` | 4 per connection slot — 80 with the default `AIRPORT_MAX_CONNECTIONS_PER_USER=20` | device id when the caller is a device, account otherwise | Connection-ticket requests |
+| `AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE` | 600 | client IP | `/v1/connect` attempts |
+
+The ticket budget is separate from the auth budget so a reconnect storm cannot
+starve an account's own devices. All three count per minute, so a legitimate
+spike clears within a minute; raise a value only if your fleet's steady-state
+rate genuinely exceeds it.
+
+### Backups
 
 SQLite runs in WAL mode. A plain file copy while the server is running can miss
 the `-wal` contents.
@@ -493,7 +605,7 @@ Test a restore on a spare instance. The schema is created automatically, so an
 empty database plus a fresh start is also a valid recovery path — but it loses
 accounts, devices, grants, and queued mail.
 
-## Upgrades
+### Upgrades
 
 1. Back up the database.
 2. Replace the binary or image.
@@ -513,29 +625,31 @@ Rotating `AIRPORT_JWT_SECRET` invalidates all access tokens immediately. Clients
 refresh normally, so the user impact is a single refresh round trip; refresh
 tokens are unaffected unless you also revoke them.
 
-## Monitoring
+### Monitoring
 
-| Endpoint | Use |
-| --- | --- |
-| `GET /healthz` | Liveness; process is up. Includes uptime and live connection count |
-| `GET /readyz` | Readiness; SQLite answers |
-| `GET /version` | Version and protocol version |
+Alert on:
 
-Logs are JSON by default (`AIRPORT_LOG_FORMAT=json`) and include ids, codes, and
-counts — never payloads or secrets.
-
-Useful things to alert on:
-
-- `/readyz` failing for more than a minute.
+- `/readyz` failing (503) for more than a minute.
+- A rising rate of `429` responses, which means a client is above one of the
+  budgets in [Rate limits and 429s](#rate-limits-and-429s).
 - A rising rate of `internal` errors.
 - A device flapping between online and offline.
 - Disk usage of the database and its WAL.
 
-## Troubleshooting
+### Troubleshooting
 
 **`missing required environment variable AIRPORT_JWT_SECRET`** — set it in `.env`
 or the unit's `EnvironmentFile`. `.env` is read from the working directory; use
 `AIRPORT_ENV_FILE` if the service starts elsewhere.
+
+**Startup refuses the JWT secret** — it must be at least 32 characters and must
+not be the development secret published in this repository. Generate one with
+`openssl rand -base64 48`.
+
+**`429` on login, pairing, or `/tickets`** — one of the three budgets in
+[Rate limits and 429s](#rate-limits-and-429s) was exceeded. Identify the client
+by IP or device id in the logs before raising the matching variable; a burst
+from a single source is usually a retry loop, not capacity.
 
 **WebSocket returns 401** — tickets are single-use and expire after 90 seconds.
 Request a new one; do not reuse a ticket or a URL from a log.
@@ -555,5 +669,35 @@ Devices should either accept that or use a device target.
 temporarily to create the account, then close it again. The first account on an
 empty database is always allowed.
 
+**`503` with `database is not ready` from `/readyz`** — the readiness query
+failed or exceeded its 2-second bound. Check disk space and the WAL size first;
+a saturated pool also drains the instance this way on purpose.
+
 **Clock skew** — JWT validation allows five seconds of leeway. Larger skew will
 reject access tokens; keep both hosts on NTP.
+
+## Acceptance checklist
+
+Run this after any recipe above, substituting `https://localhost:8443` and
+`--cacert tls/ca.pem` for the in-process TLS shape:
+
+```bash
+curl -fsS http://127.0.0.1:8787/healthz
+curl -fsS http://127.0.0.1:8787/readyz
+curl -fsS http://127.0.0.1:8787/version
+```
+
+You are done when:
+
+- `/healthz` returns `200` with `uptimeSeconds` increasing on a second call.
+- `/readyz` returns `200` with `checks.database` set to `ok`.
+- The listener is where you meant it: `127.0.0.1:8787` behind a proxy, or the
+  TLS port with `openssl s_client` reporting `Verification: OK`.
+- The container reports `healthy` (if you used one), and a restart kept the data
+  in the same volume with UID `10001` on the database files.
+- `AIRPORT_ALLOW_REGISTRATION` is `false` and `AIRPORT_JWT_SECRET` is a private
+  value, not the shipped placeholder.
+- A backup exists and you have restored it once on a spare instance.
+
+The credential model, threat model, and what Airport does not protect against
+are in [Security](security.md).
