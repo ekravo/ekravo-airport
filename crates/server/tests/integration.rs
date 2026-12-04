@@ -81,6 +81,23 @@ async fn delete(server: &TestServer, path: &str, token: &str) -> (u16, Value) {
     decode(response).await
 }
 
+/// A POST carrying explicit headers, for the proxy and rate-limit cases.
+async fn post_with_headers(
+    server: &TestServer,
+    path: &str,
+    body: Value,
+    headers: &[(&str, &str)],
+) -> (u16, Value) {
+    let mut request = reqwest::Client::new()
+        .post(format!("{}{path}", server.http))
+        .json(&body);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.send().await.expect("request");
+    decode(response).await
+}
+
 async fn decode(response: reqwest::Response) -> (u16, Value) {
     let status = response.status().as_u16();
     let text = response.text().await.expect("body");
@@ -160,6 +177,17 @@ async fn connect(server: &TestServer, ticket: &str) -> Ws {
         .expect("websocket connect");
     assert_eq!(response.status().as_u16(), 101);
     socket
+}
+
+/// The status the server answers a WebSocket handshake with, without needing
+/// the upgrade to succeed.
+async fn connect_status(server: &TestServer, ticket: &str) -> u16 {
+    let url = format!("{}/v1/connect?ticket={ticket}", server.ws);
+    match tokio_tungstenite::connect_async(&url).await {
+        Ok((_, response)) => response.status().as_u16(),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(error) => panic!("unexpected WebSocket error: {error}"),
+    }
 }
 
 async fn read_frame(socket: &mut Ws) -> Value {
@@ -1159,4 +1187,145 @@ async fn revoking_a_device_removes_its_shares() {
     let (status, body) = get(&server, "/api/v1/grants", Some(&owner)).await;
     assert_eq!(status, 200);
     assert_eq!(body["owned"].as_array().expect("owned").len(), 0);
+}
+
+#[tokio::test]
+async fn a_device_credential_cannot_mint_a_client_ticket() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "escalate@example.com").await;
+    let (_, credential) = pair_device(&server, &access, "Laptop").await;
+
+    // A device ticket is bound to its device; a client ticket is a full user
+    // session that `devices::revoke` cannot tear down. A device credential must
+    // never be able to ask for one.
+    let (status, body) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "client" }),
+        Some(&credential),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "a device credential minted a client ticket: {body}"
+    );
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    // The mirror case is unchanged: a user token cannot mint a device ticket.
+    let (status, _) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "device" }),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // Each credential still mints the ticket that matches its own authority.
+    let (status, _) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "client" }),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    let (status, _) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "device" }),
+        Some(&credential),
+    )
+    .await;
+    assert_eq!(status, 201);
+}
+
+#[tokio::test]
+async fn rotating_a_device_credential_retires_its_outstanding_tickets() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "rotate-ticket@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Laptop").await;
+
+    // A leaked credential mints a ticket before the owner reacts. The ticket is
+    // authorized from its own row, so it would outlive the credential.
+    let stale = ticket(&server, &credential, "device").await;
+
+    let (status, rotated) = post(
+        &server,
+        &format!("/api/v1/devices/{device_id}/rotate"),
+        json!({}),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let new_credential = rotated["credential"].as_str().expect("new credential");
+
+    // Rotation is the incident-response action: the pre-minted ticket must die
+    // with the credential instead of handing the device to its holder.
+    assert_eq!(connect_status(&server, &stale).await, 401);
+
+    // The rotated credential itself still works.
+    let fresh = ticket(&server, new_credential, "device").await;
+    let mut device = connect(&server, &fresh).await;
+    let welcome = read_type(&mut device, "welcome").await;
+    assert_eq!(welcome["role"], "device");
+    assert_eq!(welcome["deviceId"], device_id);
+}
+
+#[tokio::test]
+async fn rate_limits_are_keyed_on_the_rightmost_forwarded_hop() {
+    let mut config = Config::dev_defaults();
+    config.trust_proxy = true;
+    config.auth_attempts_per_minute = 2;
+    let server = spawn_with(config).await;
+    let (_, _) = register(&server, "ratelimit@example.com").await;
+
+    let wrong = json!({ "email": "ratelimit@example.com", "password": "wrong password" });
+
+    // A proxy appends the hop it saw, so `2.2.2.2` is the real client and the
+    // leading entry is whatever the client wrote. Varying it must not buy a
+    // fresh bucket.
+    let (status, _) = post_with_headers(
+        &server,
+        "/api/v1/auth/login",
+        wrong.clone(),
+        &[("x-forwarded-for", "1.1.1.1, 2.2.2.2")],
+    )
+    .await;
+    assert_eq!(
+        status, 401,
+        "the first attempt must reach the credential check"
+    );
+
+    let (status, _) = post_with_headers(
+        &server,
+        "/api/v1/auth/login",
+        wrong.clone(),
+        &[("x-forwarded-for", "9.9.9.9, 2.2.2.2")],
+    )
+    .await;
+    assert_eq!(status, 401, "the second attempt must still be allowed");
+
+    let (status, body) = post_with_headers(
+        &server,
+        "/api/v1/auth/login",
+        wrong.clone(),
+        &[("x-forwarded-for", "8.8.8.8, 2.2.2.2")],
+    )
+    .await;
+    assert_eq!(
+        status, 429,
+        "spoofing the leftmost entry reset the bucket: {body}"
+    );
+
+    // A genuinely different rightmost hop keeps its own bucket.
+    let (status, _) = post_with_headers(
+        &server,
+        "/api/v1/auth/login",
+        wrong,
+        &[("x-forwarded-for", "2.2.2.2, 3.3.3.3")],
+    )
+    .await;
+    assert_eq!(status, 401, "a different peer must not inherit the bucket");
 }

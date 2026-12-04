@@ -321,6 +321,15 @@ export class AirportConnection {
       message.event && `${message.event}.reply`.length <= 128
         ? `${message.event}.reply`
         : "reply";
+    // `encryptWith` is what selects the sealed path. A peer that never sent a
+    // `hello` has no key, which would silently downgrade this reply to
+    // plaintext; plaintext has to be asked for explicitly instead.
+    if (options.encrypt !== false && !from.publicKey) {
+      throw new AirportSocketError(
+        "no_peer_key",
+        "the peer did not advertise a public key; pass { encrypt: false } to send plaintext",
+      );
+    }
     return this.send({
       to: { kind: "connection", id: from.connectionId },
       event: options.event ?? defaultEvent,
@@ -519,9 +528,13 @@ export class AirportConnection {
       if (this.options.autoAck !== false) this.ack(frame.msgId, frame.seq);
       return;
     }
-    // Bounded so a long-lived session cannot grow without limit. Recent ids,
-    // which are the ones that can be replayed, stay in the set.
-    if (this.seen.size >= 4096) this.seen.clear();
+    // Bounded so a long-lived session cannot grow without limit. Evict the
+    // oldest id only: clearing the whole set would re-deliver a replay that
+    // arrives right after the wipe.
+    if (this.seen.size >= 4096) {
+      const oldest = this.seen.values().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
     this.seen.add(dedupeKey);
 
     let decoded: DecodedMessage;

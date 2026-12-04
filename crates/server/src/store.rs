@@ -472,6 +472,8 @@ pub async fn rotate_device_credential(
     credential_hash: &str,
     credential_prefix: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let now = now_secs();
     let result = sqlx::query(
         "UPDATE devices SET credential_hash = ?, credential_prefix = ?
          WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
@@ -480,9 +482,24 @@ pub async fn rotate_device_credential(
     .bind(credential_prefix)
     .bind(device_id)
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(result.rows_affected() > 0)
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    // Rotation is the incident-response action for a leaked credential, but a
+    // ticket is authorized from its own row and outlives the credential that
+    // minted it. Retire every outstanding ticket for the device in the same
+    // transaction, so a pre-minted ticket cannot hand the identity to whoever
+    // already holds it.
+    sqlx::query("UPDATE tickets SET consumed_at = ? WHERE device_id = ? AND consumed_at IS NULL")
+        .bind(now)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn touch_device(pool: &SqlitePool, device_id: &str) -> Result<(), sqlx::Error> {

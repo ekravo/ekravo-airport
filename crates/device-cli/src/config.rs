@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceConfig {
     pub server: String,
     pub device_id: String,
@@ -17,6 +17,21 @@ pub struct DeviceConfig {
     /// Base64 X25519 static secret.
     pub private_key: String,
     pub public_key: String,
+}
+
+// Hand-written so a `{:?}` of the config - in a log line, an error, or a panic
+// message - cannot leak the bearer credential or the long-term private key.
+impl std::fmt::Debug for DeviceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceConfig")
+            .field("server", &self.server)
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("credential", &"<redacted>")
+            .field("private_key", &"<redacted>")
+            .field("public_key", &self.public_key)
+            .finish()
+    }
 }
 
 impl DeviceConfig {
@@ -107,4 +122,47 @@ fn restrict(path: &std::path::Path) -> Result<()> {
 fn restrict_dir(path: &std::path::Path) -> Result<()> {
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> DeviceConfig {
+        DeviceConfig {
+            server: "https://airport.example.com".into(),
+            device_id: "dev_1".into(),
+            device_name: "Laptop".into(),
+            credential: "airport_dev_credential_secret".into(),
+            private_key: "cHJpdmF0ZS1rZXktbWF0ZXJpYWw=".into(),
+            public_key: "cHVibGljLWtleQ==".into(),
+        }
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_credential_or_private_key() {
+        let config = sample();
+        let rendered = format!("{config:?}");
+
+        assert!(!rendered.contains(&config.credential));
+        assert!(!rendered.contains(&config.private_key));
+        assert!(rendered.contains("redacted"));
+        // Non-secret fields stay readable, so the output is still useful.
+        assert!(rendered.contains(&config.server));
+        assert!(rendered.contains(&config.device_id));
+        assert!(rendered.contains(&config.public_key));
+    }
+
+    #[test]
+    fn a_config_round_trips_through_json() {
+        let config = sample();
+        let encoded = serde_json::to_string(&config).expect("serialize");
+        let decoded: DeviceConfig = serde_json::from_str(&encoded).expect("deserialize");
+
+        assert_eq!(decoded.server, config.server);
+        assert_eq!(decoded.device_id, config.device_id);
+        assert_eq!(decoded.credential, config.credential);
+        assert_eq!(decoded.private_key, config.private_key);
+        assert_eq!(decoded.public_key, config.public_key);
+    }
 }
