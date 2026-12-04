@@ -122,6 +122,14 @@ function webSocketBase(baseUrl: string): string {
   return baseUrl.replace(/^http/, "ws").replace(/\/+$/, "");
 }
 
+/**
+ * Compare a URL's scheme, which RFC 3986 §3.1 makes case-insensitive. Only the
+ * leading `scheme:` slice is lowercased, so the rest of the URL is untouched.
+ */
+function hasScheme(url: string, scheme: string): boolean {
+  return url.slice(0, scheme.length).toLowerCase() === scheme;
+}
+
 function newMessageId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(12));
   return `msg_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -399,10 +407,11 @@ export class AirportConnection {
     if (this.closed) return;
 
     const url = ticket.url ?? `${webSocketBase(this.client.baseUrl)}${ticket.path}`;
-    // `connect()` validates the configured base URL, but `ticket.url` is built by
-    // the server and can downgrade an https deployment to plaintext ws://. Refuse
-    // it outright: reconnecting would only repeat the downgrade.
-    if (this.client.baseUrl.startsWith("https:") && !url.startsWith("wss:")) {
+    // Nothing in the SDK validates the scheme of the configured base URL, and
+    // `ticket.url` is built by the server, so it can downgrade an https
+    // deployment to plaintext ws://. Refuse it outright: reconnecting would only
+    // repeat the downgrade.
+    if (hasScheme(this.client.baseUrl, "https:") && !hasScheme(url, "wss:")) {
       this.closed = true;
       this.stopHeartbeat();
       this.clearConnectTimer();

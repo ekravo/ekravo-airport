@@ -290,76 +290,97 @@ test("the dedupe set evicts one id at a time instead of clearing", async () => {
   assert.equal(delivered.length, total);
 });
 
-test("an https base refuses a plaintext ticket URL and does not reconnect", async () => {
-  const before = FakeWebSocket.instances.length;
-  let ticketCalls = 0;
-  const client = new AirportClient({
-    baseUrl: "https://airport.test",
-    fetch: async () => {
-      ticketCalls += 1;
-      return ticketResponse();
-    },
-    WebSocket: FakeWebSocket,
+// Schemes are case-insensitive (RFC 3986 §3.1), so an `HTTPS://` base must not
+// slip past the guard that stops a server-advertised plaintext ticket URL.
+for (const baseUrl of ["https://airport.test", "HTTPS://airport.test"]) {
+  test(`an https base refuses a plaintext ticket URL and does not reconnect (${baseUrl})`, async () => {
+    const before = FakeWebSocket.instances.length;
+    let ticketCalls = 0;
+    const client = new AirportClient({
+      baseUrl,
+      fetch: async () => {
+        ticketCalls += 1;
+        return ticketResponse();
+      },
+      WebSocket: FakeWebSocket,
+    });
+    client.setTokens("access-1");
+
+    // Reconnect is enabled on purpose: a downgraded transport is permanent, so
+    // the client must stop instead of retrying into the same cleartext socket.
+    // `reconnectMinMs: 1` keeps any scheduled timer inside this test's reach.
+    const connection = client.connect({ autoReconnect: true, reconnectMinMs: 1 });
+    const errors = [];
+    const closes = [];
+    connection.on("error", (error) => errors.push(error));
+    connection.on("close", (event) => closes.push(event));
+    // Attached synchronously so the rejection is never unhandled, then awaited
+    // below: a consumer `await`ing `ready` must fail instead of hanging.
+    const readyRejection = assert.rejects(
+      connection.ready,
+      (error) => error.code === "insecure_transport",
+    );
+
+    for (let attempt = 0; attempt < 100 && errors.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+
+    await readyRejection;
+    assert.equal(errors.length, 1, "exactly one error is emitted");
+    assert.equal(errors[0].code, "insecure_transport");
+    assert.equal(errors[0].fatal, true);
+    assert.equal(FakeWebSocket.instances.length, before, "no socket may be opened");
+    assert.equal(connection.currentState, "closed");
+    assert.deepEqual(closes, [{ reconnecting: false }]);
+    assert.equal(connection.reconnectTimer, undefined, "no reconnect timer may be scheduled");
+    assert.equal(connection.attempts, 0, "no reconnect attempt may be counted");
+
+    // A timer, had one been scheduled, would fire within `reconnectMinMs` plus
+    // the 250 ms jitter ceiling; 300 ms makes the wait below meaningful.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(FakeWebSocket.instances.length, before, "no reconnect may open a socket");
+    assert.equal(ticketCalls, 1, "the client must not ask for another ticket");
   });
-  client.setTokens("access-1");
+}
 
-  // Reconnect is enabled on purpose: a downgraded transport is permanent, so
-  // the client must stop instead of retrying into the same cleartext socket.
-  const connection = client.connect({ autoReconnect: true });
-  const errors = [];
-  const closes = [];
-  connection.on("error", (error) => errors.push(error));
-  connection.on("close", (event) => closes.push(event));
-  connection.ready.catch(() => {});
+// A `wss:` ticket URL is accepted whatever the case of its scheme, which is
+// what RFC 3986 §3.1 requires and what `url::Url` already dialled.
+for (const ticketUrl of [
+  "wss://airport.test/v1/connect?ticket=ticket-1",
+  "WSS://airport.test/v1/connect?ticket=ticket-1",
+]) {
+  test(`an https base still opens a wss ticket normally (${ticketUrl})`, async () => {
+    const before = FakeWebSocket.instances.length;
+    const client = new AirportClient({
+      baseUrl: "https://airport.test",
+      fetch: async () =>
+        response({
+          ticket: "ticket-1",
+          kind: "client",
+          expiresAt: "2026-01-01T00:01:30Z",
+          path: "/v1/connect?ticket=ticket-1",
+          url: ticketUrl,
+        }),
+      WebSocket: FakeWebSocket,
+    });
+    client.setTokens("access-1");
+    const connection = client.connect({ autoReconnect: false });
+    const errors = [];
+    connection.on("error", (error) => errors.push(error));
 
-  for (let attempt = 0; attempt < 100 && errors.length === 0; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 1));
-  }
+    let socket;
+    for (let attempt = 0; attempt < 100 && !socket; attempt += 1) {
+      socket = FakeWebSocket.instances[before];
+      if (!socket) await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    assert.ok(socket, "the client never opened a socket");
+    assert.equal(socket.url, ticketUrl);
+    socket.open();
+    socket.receive(welcomeFrame());
+    await connection.ready;
 
-  assert.equal(errors.length, 1, "exactly one error is emitted");
-  assert.equal(errors[0].code, "insecure_transport");
-  assert.equal(errors[0].fatal, true);
-  assert.equal(FakeWebSocket.instances.length, before, "no socket may be opened");
-  assert.equal(connection.currentState, "closed");
-  assert.deepEqual(closes, [{ reconnecting: false }]);
-
-  // Give a stray reconnect timer a chance to fire.
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(FakeWebSocket.instances.length, before, "no reconnect may be scheduled");
-  assert.equal(ticketCalls, 1, "the client must not ask for another ticket");
-});
-
-test("an https base still opens a wss ticket normally", async () => {
-  const before = FakeWebSocket.instances.length;
-  const client = new AirportClient({
-    baseUrl: "https://airport.test",
-    fetch: async () =>
-      response({
-        ticket: "ticket-1",
-        kind: "client",
-        expiresAt: "2026-01-01T00:01:30Z",
-        path: "/v1/connect?ticket=ticket-1",
-        url: "wss://airport.test/v1/connect?ticket=ticket-1",
-      }),
-    WebSocket: FakeWebSocket,
+    assert.equal(connection.currentState, "open");
+    assert.deepEqual(errors, []);
+    connection.close();
   });
-  client.setTokens("access-1");
-  const connection = client.connect({ autoReconnect: false });
-  const errors = [];
-  connection.on("error", (error) => errors.push(error));
-
-  let socket;
-  for (let attempt = 0; attempt < 100 && !socket; attempt += 1) {
-    socket = FakeWebSocket.instances[before];
-    if (!socket) await new Promise((resolve) => setTimeout(resolve, 1));
-  }
-  assert.ok(socket, "the client never opened a socket");
-  assert.equal(socket.url, "wss://airport.test/v1/connect?ticket=ticket-1");
-  socket.open();
-  socket.receive(welcomeFrame());
-  await connection.ready;
-
-  assert.equal(connection.currentState, "open");
-  assert.deepEqual(errors, []);
-  connection.close();
-});
+}
