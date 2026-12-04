@@ -109,6 +109,24 @@ production desktop application should store the credential in the OS credential
 store (Keychain, libsecret, DPAPI/Credential Manager) and keep only non-secret
 metadata in the config file. See [integration](integration.md).
 
+### Key changes
+
+A device's public key is recorded at pairing and pinned to that device row. When
+the socket opens the server loads the key, and every `hello` on that socket must
+repeat it exactly: a different key, or a `hello` without `publicKey`, is rejected
+with `forbidden` and the connection is closed. This stops a ticket holder from
+substituting their own key and receiving the device's replies, and stops a
+missing field from downgrading replies to plaintext.
+
+There is no key-rotation endpoint. `POST /devices/pair` writes `public_key` only
+when the device is created, and rotating a device credential does not touch the
+key. A device whose local key no longer matches — a regenerated keystore, a
+restored backup, or a client that never persisted its identity — is disconnected
+on every connect until it re-pairs. Re-pairing mints a **new** `deviceId`, so
+every grant and every queued mailbox row for the old id is orphaned and the
+grantee must be granted access to the new id. Plan for this before shipping a
+client that can lose its identity.
+
 ## Transport
 
 - Use `https://` and `wss://` in production. Either terminate TLS at Airport

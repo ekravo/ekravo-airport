@@ -130,6 +130,17 @@ async fn register(server: &TestServer, email: &str) -> (String, String) {
 }
 
 async fn pair_device(server: &TestServer, token: &str, name: &str) -> (String, String) {
+    pair_device_with_key(server, token, name, None).await
+}
+
+/// Pair a device that also registers its long-term public key, so the server can
+/// bind every later `hello` to that key.
+async fn pair_device_with_key(
+    server: &TestServer,
+    token: &str,
+    name: &str,
+    public_key: Option<&str>,
+) -> (String, String) {
     let (status, body) = post(
         server,
         "/api/v1/devices/pairing",
@@ -140,13 +151,11 @@ async fn pair_device(server: &TestServer, token: &str, name: &str) -> (String, S
     assert_eq!(status, 201, "pairing code failed: {body}");
     let code = body["code"].as_str().expect("code");
 
-    let (status, body) = post(
-        server,
-        "/api/v1/devices/pair",
-        json!({ "code": code, "name": name, "platform": "test" }),
-        None,
-    )
-    .await;
+    let mut request = json!({ "code": code, "name": name, "platform": "test" });
+    if let Some(key) = public_key {
+        request["publicKey"] = json!(key);
+    }
+    let (status, body) = post(server, "/api/v1/devices/pair", request, None).await;
     assert_eq!(status, 201, "pairing failed: {body}");
     (
         body["device"]["id"]
@@ -720,6 +729,127 @@ async fn grants_bound_cross_account_access() {
         read_type(&mut guest_socket, "error").await["code"],
         "forbidden"
     );
+}
+
+/// A device replying to a live connection of another account must be bound by
+/// the same event allowlist as a mailbox delivery. Before this check the server
+/// only verified that *a* grant existed, so a guest shared `chat.*` could still
+/// receive `shell.exec` replies.
+#[tokio::test]
+async fn grant_events_bound_device_replies() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "reply-owner@example.com").await;
+    let (guest, _) = register(&server, "reply-guest@example.com").await;
+    let (device_id, credential) = pair_device(&server, &owner, "Replier").await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "reply-guest@example.com",
+            "label": "chat only",
+            "allowedEvents": ["chat.*"]
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+
+    let guest_ticket = ticket(&server, &guest, "client").await;
+    let mut guest_socket = connect(&server, &guest_ticket).await;
+    let guest_welcome = read_type(&mut guest_socket, "welcome").await;
+    let guest_connection = guest_welcome["connectionId"]
+        .as_str()
+        .expect("connection id")
+        .to_string();
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let reply = |msg_id: &str, event: &str| {
+        json!({
+            "v": 1,
+            "type": "msg",
+            "msgId": msg_id,
+            "to": { "kind": "connection", "id": guest_connection },
+            "event": event,
+            "payload": r#"{"text":"hi"}"#,
+        })
+    };
+
+    send_frame(&mut device, reply("reply-denied", "shell.exec")).await;
+    let denied = read_type(&mut device, "error").await;
+    assert_eq!(denied["code"], "forbidden", "{denied}");
+    assert_eq!(denied["msgId"], "reply-denied");
+
+    send_frame(&mut device, reply("reply-allowed", "chat.delta")).await;
+    let delivered = read_type(&mut guest_socket, "msg").await;
+    assert_eq!(delivered["msgId"], "reply-allowed");
+    assert_eq!(delivered["event"], "chat.delta");
+    assert_eq!(delivered["payload"], r#"{"text":"hi"}"#);
+}
+
+/// A `hello` may repeat the key the device registered when it was paired, but a
+/// different key would let whoever holds a ticket receive the device's replies.
+#[tokio::test]
+async fn hello_with_a_different_public_key_is_rejected() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "hello-key@example.com").await;
+    let registered = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Bound", Some(&registered)).await;
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    // Repeating the registered key is the normal case and is accepted.
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "hello", "publicKey": registered }),
+    )
+    .await;
+
+    let replacement = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "hello", "publicKey": replacement }),
+    )
+    .await;
+    let error = read_type(&mut device, "error").await;
+    assert_eq!(error["code"], "forbidden", "{error}");
+    assert_eq!(
+        error["message"],
+        "device public key does not match the registered key"
+    );
+
+    // The connection halts instead of continuing with a substituted key.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match device.next().await {
+                Some(Ok(Message::Close(_))) | None => return true,
+                Some(Ok(_)) => continue,
+                Some(Err(_)) => return false,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the connection to close");
+    assert!(closed, "the socket must close after a key mismatch");
+
+    // The peer observes `Close` before `run_socket` returns and
+    // `UnregisterOnDrop` removes the registry entry, so poll instead of
+    // asserting once: a single check races the cleanup on a loaded machine.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.state.registry.device(&device_id).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rejected socket must not stay registered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -2029,6 +2159,62 @@ async fn acks_reject_bad_sequences_and_report_unknown_rows() {
     )
     .await;
     assert_eq!(read_type(&mut device, "error").await["code"], "not_found");
+}
+
+/// An ack that cannot be written is not a no-op: the peer must learn the write
+/// failed so it can redeliver, and the socket task must survive the error.
+#[tokio::test]
+async fn ack_persistence_failure_reports_internal() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "ack-failure@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Acking").await;
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&device_id, "ack-lost", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    read_type(&mut client, "ack").await;
+    let delivered = read_type(&mut device, "msg").await;
+    let seq = delivered["seq"].as_i64().expect("seq");
+
+    // Every write now fails, including the ack's UPDATE.
+    server.state.pool.close().await;
+
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "ack", "msgId": "ack-lost", "seq": seq }),
+    )
+    .await;
+    let error = read_type(&mut device, "error").await;
+    assert_eq!(error["code"], "internal", "{error}");
+    assert_eq!(error["message"], "could not record the acknowledgement");
+    assert_eq!(error["msgId"], "ack-lost");
+
+    // The frame loop is still running: a ping is answered without the database.
+    device
+        .send(Message::Ping(Vec::new()))
+        .await
+        .expect("ping send");
+    let alive = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match device.next().await {
+                Some(Ok(Message::Pong(_))) => return true,
+                Some(Ok(_)) => continue,
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for a pong");
+    assert!(alive, "the connection must survive an ack write failure");
 }
 
 /// `SELECT 1` never opens the database file, so a truncated file, a corrupt

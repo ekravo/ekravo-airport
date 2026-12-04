@@ -17,6 +17,10 @@ pub struct ConnHandle {
     /// Long-term X25519 public key advertised by this peer, used by the other
     /// side to encrypt replies.
     public_key: Mutex<Option<String>>,
+    /// The key this peer registered when it was paired, if any. A `hello` may
+    /// not replace it: an attacker who stole a ticket must not be able to
+    /// advertise a different key and receive replies meant for the device.
+    registered_public_key: Mutex<Option<String>>,
     /// Bounded outbound queue. `try_send` is used so a slow peer cannot make the
     /// server buffer without limit.
     pub tx: mpsc::Sender<String>,
@@ -44,6 +48,7 @@ impl ConnHandle {
             device_id,
             device_name,
             public_key: Mutex::new(None),
+            registered_public_key: Mutex::new(None),
             tx,
             shutdown: Arc::new(Notify::new()),
             opened_at: now,
@@ -69,6 +74,21 @@ impl ConnHandle {
 
     pub fn public_key(&self) -> Option<String> {
         self.public_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_registered_public_key(&self, key: Option<String>) {
+        let mut guard = self
+            .registered_public_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = key;
+    }
+
+    pub fn registered_public_key(&self) -> Option<String> {
+        self.registered_public_key
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -268,6 +288,19 @@ mod tests {
             )),
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn the_registered_key_is_separate_from_the_advertised_key() {
+        let (handle, _rx) = handle("conn_1", Some("dev_1"));
+        assert_eq!(handle.registered_public_key(), None);
+        handle.set_registered_public_key(Some("registered".into()));
+        handle.set_public_key(Some("advertised".into()));
+        assert_eq!(
+            handle.registered_public_key().as_deref(),
+            Some("registered")
+        );
+        assert_eq!(handle.public_key().as_deref(), Some("advertised"));
     }
 
     #[tokio::test]
