@@ -957,7 +957,11 @@ async fn acknowledgements_are_scoped_to_one_delivery() {
     let (status, _) = post(
         &server,
         "/api/v1/grants",
-        json!({ "deviceId": device_id, "granteeEmail": "ack-guest@example.com" }),
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "ack-guest@example.com",
+            "allowedEvents": ["*"]
+        }),
         Some(&owner),
     )
     .await;
@@ -1222,7 +1226,11 @@ async fn revoking_a_device_removes_its_shares() {
     let (status, _) = post(
         &server,
         "/api/v1/grants",
-        json!({ "deviceId": device_id, "granteeEmail": "share-guest@example.com" }),
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "share-guest@example.com",
+            "allowedEvents": ["*"]
+        }),
         Some(&owner),
     )
     .await;
@@ -1443,4 +1451,277 @@ async fn a_replaced_device_socket_does_not_mark_the_device_offline() {
     let (status, body) = get(&server, "/api/v1/devices", Some(&access)).await;
     assert_eq!(status, 200);
     assert_eq!(body["devices"][0]["online"], true);
+}
+
+/// Register and keep both halves of the session. Most tests only need the
+/// access token; the session tests need the refresh token too.
+async fn register_session(server: &TestServer, email: &str) -> (String, String) {
+    let (status, body) = post(
+        server,
+        "/api/v1/auth/register",
+        json!({ "email": email, "password": PASSWORD, "displayName": "Test User" }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "registration failed: {body}");
+    (
+        body["accessToken"]
+            .as_str()
+            .expect("access token")
+            .to_string(),
+        body["refreshToken"]
+            .as_str()
+            .expect("refresh token")
+            .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn ack_floods_are_throttled_without_spending_the_frame_budget() {
+    let mut config = Config::dev_defaults();
+    config.messages_per_second = 1;
+    config.message_burst = 1;
+    let server = spawn_with(config).await;
+
+    let (access, _) = register(&server, "ack-flood@example.com").await;
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+
+    // Acks get their own budget (4/s, burst 4). Ten back-to-back acks must
+    // therefore be rejected with `slow_down`, not pass for free.
+    for index in 0..10 {
+        send_frame(
+            &mut client,
+            json!({ "v": 1, "type": "ack", "msgId": format!("flood-{index}") }),
+        )
+        .await;
+    }
+    let mut saw_slow_down = false;
+    for _ in 0..20 {
+        let frame = read_frame(&mut client).await;
+        if frame["type"] == "error" && frame["code"] == "slow_down" {
+            saw_slow_down = true;
+            break;
+        }
+    }
+    assert!(saw_slow_down, "acks must be rate limited with slow_down");
+
+    // The acks must not have spent the ordinary frame budget: a ping still
+    // succeeds instead of being answered with `rate_limited`.
+    send_frame(&mut client, json!({ "v": 1, "type": "ping" })).await;
+    loop {
+        let frame = read_frame(&mut client).await;
+        assert_ne!(
+            frame["code"], "rate_limited",
+            "an ack flood must not consume the frame budget: {frame}"
+        );
+        if frame["type"] == "pong" {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_credential_prefix_collision_authenticates_the_right_device() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "prefix@example.com").await;
+    let (first_id, _) = pair_device(&server, &access, "First").await;
+    let (second_id, second_credential) = pair_device(&server, &access, "Second").await;
+
+    // Force a 64-bit prefix collision while the full hashes stay distinct.
+    let hash = airport_server::auth::sha256_hex(&second_credential);
+    let prefix = airport_server::auth::secret_prefix(&hash);
+    sqlx::query("UPDATE devices SET credential_prefix = ?")
+        .bind(&prefix)
+        .execute(&server.state.pool)
+        .await
+        .expect("prefix collision");
+
+    // The lookup must select the row whose full hash matches, not whichever
+    // row the non-unique prefix index returns first.
+    let (status, body) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "device" }),
+        Some(&second_credential),
+    )
+    .await;
+    assert_eq!(
+        status, 201,
+        "the matching device must authenticate despite the prefix collision: {body}"
+    );
+
+    let (status, body) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200);
+    let ids: Vec<&str> = body["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .map(|device| device["id"].as_str().expect("device id"))
+        .collect();
+    assert!(ids.contains(&first_id.as_str()));
+    assert!(ids.contains(&second_id.as_str()));
+}
+
+#[tokio::test]
+async fn pairing_at_the_device_cap_does_not_burn_the_code() {
+    let mut config = Config::dev_defaults();
+    config.max_devices_per_user = 1;
+    let server = spawn_with(config).await;
+    let (access, _user_id) = register(&server, "cap@example.com").await;
+    let (first_device, _) = pair_device(&server, &access, "First").await;
+
+    // The pairing-code endpoint itself refuses at the cap, so insert the code
+    // directly to exercise the exchange path's own cap check.
+    let code = "airport_pair_cap-test";
+    airport_server::store::create_pairing_code(
+        &server.state.pool,
+        &airport_server::auth::sha256_hex(code),
+        &_user_id,
+        "Second",
+        airport_server::util::now_secs() + 60,
+    )
+    .await
+    .expect("pairing code");
+
+    let pair_body = json!({ "code": code, "name": "Second", "platform": "test" });
+    let (status, _) = post(&server, "/api/v1/devices/pair", pair_body.clone(), None).await;
+    assert_eq!(status, 403, "the device cap must reject the pairing");
+
+    // Free a slot. The rejected attempt must not have destroyed the code.
+    let (status, _) = delete(&server, &format!("/api/v1/devices/{first_device}"), &access).await;
+    assert_eq!(status, 204);
+
+    let (status, body) = post(&server, "/api/v1/devices/pair", pair_body, None).await;
+    assert_eq!(
+        status, 201,
+        "the single-use code must survive a rejected pairing: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_must_name_its_allowed_events() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "required-owner@example.com").await;
+    let _ = register(&server, "required-guest@example.com").await;
+    let (device_id, _) = pair_device(&server, &owner, "Shared").await;
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({ "deviceId": device_id, "granteeEmail": "required-guest@example.com" }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "omitting allowedEvents must be a 400, not a full-access grant: {body}"
+    );
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "required-guest@example.com",
+            "allowedEvents": null
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 400, "a null allowedEvents must be a 400: {body}");
+}
+
+#[tokio::test]
+async fn logout_revokes_its_session_and_leaves_others_alone() {
+    let server = spawn().await;
+    let (access, first_refresh) = register_session(&server, "logout@example.com").await;
+
+    // A second session for the same account, as if the user signed in twice.
+    let (status, body) = post(
+        &server,
+        "/api/v1/auth/login",
+        json!({ "email": "logout@example.com", "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "second login failed: {body}");
+    let second_refresh = body["refreshToken"]
+        .as_str()
+        .expect("second refresh token")
+        .to_string();
+
+    // Logout is idempotent and always answers 204, including for values that
+    // cannot be a real token.
+    for token in [
+        first_refresh.clone(),
+        first_refresh.clone(),
+        "x".repeat(600),
+        "not-a-real-token".to_string(),
+    ] {
+        let (status, _) = post(
+            &server,
+            "/api/v1/auth/logout",
+            json!({ "refreshToken": token }),
+            None,
+        )
+        .await;
+        assert_eq!(status, 204, "logout must be 204");
+    }
+
+    // Another session survives the logout.
+    let (status, body) = post(
+        &server,
+        "/api/v1/auth/refresh",
+        json!({ "refreshToken": second_refresh }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "an unrelated session must survive: {body}");
+
+    // The logged-out refresh token is revoked.
+    let (status, _) = post(
+        &server,
+        "/api/v1/auth/refresh",
+        json!({ "refreshToken": first_refresh }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "a logged-out refresh token must be rejected");
+
+    // Logout does not revoke the access token: it keeps working until expiry.
+    // This is a deliberate, pinned contract, not an accident.
+    let (status, body) = get(&server, "/api/v1/me", Some(&access)).await;
+    assert_eq!(
+        status, 200,
+        "the access token must still work until it expires: {body}"
+    );
+}
+
+#[tokio::test]
+async fn two_parallel_refreshes_yield_exactly_one_success() {
+    let server = spawn().await;
+    let (_access, refresh) = register_session(&server, "refresh-race@example.com").await;
+    let body = json!({ "refreshToken": refresh });
+
+    // The integration pool is pinned to one connection, so these requests
+    // serialize: this pins the replay path (the second use of a rotated token
+    // fails) rather than a true database race. The conditional UPDATE in
+    // `rotate_refresh_token` is what makes the race safe in production.
+    let (first, second) = tokio::join!(
+        post(&server, "/api/v1/auth/refresh", body.clone(), None),
+        post(&server, "/api/v1/auth/refresh", body, None),
+    );
+
+    let statuses = [first.0, second.0];
+    assert_eq!(
+        statuses.iter().filter(|status| **status == 200).count(),
+        1,
+        "exactly one refresh may succeed: {statuses:?}"
+    );
+    assert!(
+        statuses.contains(&401),
+        "the replaying refresh must be rejected: {statuses:?}"
+    );
 }

@@ -42,6 +42,7 @@ pub struct DeviceRow {
 pub struct PairingRow {
     pub user_id: String,
     pub device_name: String,
+    pub consumed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -309,6 +310,23 @@ pub async fn create_pairing_code(
     .map(|_| ())
 }
 
+/// Look up a pairing code without spending it, so callers can reject a
+/// request (disabled account, device cap) before the single-use credential is
+/// consumed.
+pub async fn pairing_code_by_hash(
+    pool: &SqlitePool,
+    code_hash: &str,
+) -> Result<Option<PairingRow>, sqlx::Error> {
+    sqlx::query_as::<_, PairingRow>(
+        "SELECT user_id, device_name, consumed_at FROM pairing_codes
+         WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?",
+    )
+    .bind(code_hash)
+    .bind(now_secs())
+    .fetch_optional(pool)
+    .await
+}
+
 /// Single-use consumption. The `consumed_at IS NULL` predicate makes two
 /// simultaneous exchanges race safely: exactly one updates a row.
 pub async fn consume_pairing_code(
@@ -318,13 +336,32 @@ pub async fn consume_pairing_code(
     sqlx::query_as::<_, PairingRow>(
         "UPDATE pairing_codes SET consumed_at = ?
          WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?
-         RETURNING user_id, device_name",
+         RETURNING user_id, device_name, consumed_at",
     )
     .bind(now_secs())
     .bind(code_hash)
     .bind(now_secs())
     .fetch_optional(pool)
     .await
+}
+
+/// Return a consumed code to the unused pool. Used only when a request that
+/// already spent the code is rejected afterwards (a concurrent device created
+/// between the cap check and the guarded insert). The `consumed_at` predicate
+/// keeps this from releasing a code another request has since consumed.
+pub async fn release_pairing_code(
+    pool: &SqlitePool,
+    code_hash: &str,
+    consumed_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE pairing_codes SET consumed_at = NULL WHERE code_hash = ? AND consumed_at = ?",
+    )
+    .bind(code_hash)
+    .bind(consumed_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
 // --- Devices ----------------------------------------------------------------
@@ -423,14 +460,20 @@ pub async fn active_device_count(pool: &SqlitePool, user_id: &str) -> Result<i64
     .await
 }
 
-pub async fn device_by_credential_prefix(
+/// Resolve a device credential by its full hash. The 64-bit prefix index is not
+/// unique, so the predicate also matches the full hash; the constant-time
+/// compare in `extract` remains as belt-and-braces.
+pub async fn device_by_credential(
     pool: &SqlitePool,
     prefix: &str,
+    hash: &str,
 ) -> Result<Option<DeviceRow>, sqlx::Error> {
     sqlx::query_as::<_, DeviceRow>(
-        "SELECT * FROM devices WHERE credential_prefix = ? AND revoked_at IS NULL",
+        "SELECT * FROM devices
+         WHERE credential_prefix = ? AND credential_hash = ? AND revoked_at IS NULL",
     )
     .bind(prefix)
+    .bind(hash)
     .fetch_optional(pool)
     .await
 }
