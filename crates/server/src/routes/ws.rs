@@ -164,7 +164,10 @@ async fn run_socket(
         tx.clone(),
     ));
     if let Some(key) = device.as_ref().and_then(|device| device.public_key.clone()) {
-        handle.set_public_key(Some(key));
+        handle.set_public_key(Some(key.clone()));
+        // The paired key is the one this device registered. A later `hello` may
+        // repeat it but must never replace it.
+        handle.set_registered_public_key(Some(key));
     }
 
     // A second socket for the same device wins. Telling the old one prevents
@@ -370,7 +373,7 @@ impl Drop for UnregisterOnDrop {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Flow {
     Continue,
     Halt,
@@ -442,6 +445,27 @@ async fn handle_text(
             Flow::Continue
         }
         ClientFrame::Hello(hello) => {
+            // A device that registered a key may not advertise a different one.
+            // Without this check, anyone holding a valid ticket could send a
+            // `hello` naming their own key and receive the device's replies.
+            // A missing key counts as a mismatch too: silently clearing the
+            // registered key would downgrade every reply to plaintext.
+            if let Some(registered) = handle.registered_public_key() {
+                if hello.public_key.as_deref() != Some(registered.as_str()) {
+                    tracing::warn!(
+                        device_id = ?handle.device_id,
+                        connection_id = %handle.connection_id,
+                        "hello public key does not match the registered key"
+                    );
+                    send_error(
+                        handle,
+                        ErrorCode::Forbidden,
+                        "device public key does not match the registered key",
+                        None,
+                    );
+                    return Flow::Halt;
+                }
+            }
             handle.set_public_key(hello.public_key);
             Flow::Continue
         }
@@ -510,7 +534,17 @@ async fn handle_ack(
                 Some(ack.msg_id.clone()),
             );
         }
-        Err(error) => tracing::error!(error = %error, "could not acknowledge a message"),
+        Err(error) => {
+            // The peer must learn the ack was not applied, otherwise it waits
+            // for a `delivered` receipt that will never arrive.
+            send_error(
+                handle,
+                ErrorCode::Internal,
+                "could not record the acknowledgement",
+                Some(ack.msg_id.clone()),
+            );
+            tracing::error!(error = %error, "could not acknowledge a message");
+        }
     }
 
     // A mailbox larger than the initial replay batch drains one message per
@@ -753,10 +787,21 @@ async fn route_to_connection(
     let allowed = if origin.user_id == target.user_id {
         true
     } else if let Some(device_id) = &origin.device_id {
-        store::active_grant(&state.pool, device_id, &target.user_id)
+        // Cross-account delivery to a live connection is bounded by the same
+        // grant that bounds a mailbox delivery. Checking only that a grant
+        // exists let a device reply with any event, including ones the owner
+        // never shared.
+        let grant = store::active_grant(&state.pool, device_id, &target.user_id)
             .await
-            .map_err(db_error)?
-            .is_some()
+            .map_err(db_error)?;
+        match grant {
+            Some(grant) => {
+                let patterns: Vec<String> =
+                    serde_json::from_str(&grant.allowed_events).unwrap_or_default();
+                event_allowed(&patterns, &message.event)
+            }
+            None => false,
+        }
     } else {
         false
     };
@@ -1012,6 +1057,57 @@ mod tests {
             tx,
         ));
         (handle, rx)
+    }
+
+    #[tokio::test]
+    async fn hello_must_repeat_the_registered_key() {
+        use base64::Engine;
+
+        let state = test_state().await;
+        let (handle, mut rx) = handle("conn_hello", Some("dev_1"));
+        let registered = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let replacement = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        handle.set_registered_public_key(Some(registered.clone()));
+
+        let mut bucket = TokenBucket::new(10, 10);
+        let mut ack_bucket = TokenBucket::new(10, 10);
+        let mut high_water = 0;
+        let hello = |key: &str| {
+            serde_json::json!({ "v": 1, "type": "hello", "publicKey": key }).to_string()
+        };
+
+        let flow = handle_text(
+            &state,
+            &handle,
+            &mut bucket,
+            &mut ack_bucket,
+            &mut high_water,
+            &hello(&replacement),
+        )
+        .await;
+        assert_eq!(flow, Flow::Halt);
+        let frame: serde_json::Value =
+            serde_json::from_str(&rx.try_recv().expect("error frame")).expect("json");
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["code"], "forbidden");
+        assert_eq!(
+            frame["message"],
+            "device public key does not match the registered key"
+        );
+
+        // The registered key itself is accepted and stays advertised.
+        let flow = handle_text(
+            &state,
+            &handle,
+            &mut bucket,
+            &mut ack_bucket,
+            &mut high_water,
+            &hello(&registered),
+        )
+        .await;
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(handle.public_key().as_deref(), Some(registered.as_str()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
