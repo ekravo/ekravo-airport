@@ -71,11 +71,12 @@ when set; real environment variables win over the file. `AIRPORT_JWT_SECRET` is
 required, at least 32 characters, must not be the development secret published in
 this repository, and nothing else is mandatory.
 
-The binary binds `127.0.0.1:8787` by default, so a plaintext instance is not reachable
-from the network. `.env.example` pins `AIRPORT_BIND_ADDR=0.0.0.0:8787` for the
-container images, so set it to `127.0.0.1:8787` in a copied `.env` for a
-loopback-only install, and put a firewall and a TLS proxy in front of anything else.
-[QUICKSTART.md](QUICKSTART.md#2-pin-the-bind-address) walks through that edit.
+The binary binds `127.0.0.1:8787` by default, so a plaintext instance is not
+reachable from the network. `.env.example` leaves `AIRPORT_BIND_ADDR` commented
+out, so the compiled default applies; uncomment it and set `0.0.0.0:8787` only
+behind a TLS proxy or in-process TLS. Put a firewall in front of anything that is
+not loopback. [QUICKSTART.md](QUICKSTART.md#2-pin-the-bind-address) covers the
+edit.
 
 ## Docs
 

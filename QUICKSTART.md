@@ -32,14 +32,21 @@ it must not be the development secret published in this repository.
 
 ## 2. Pin the bind address
 
-The binary defaults to `127.0.0.1:8787`, so a plaintext instance is not
-reachable from the network. `.env.example` instead pins
-`AIRPORT_BIND_ADDR=0.0.0.0:8787` because the container images set it explicitly,
-so the copied `.env` listens on every interface. For a loopback-only install:
+The compiled default is `127.0.0.1:8787`, so a plaintext instance is not
+reachable from the network. Write it explicitly so a container image or a copied
+example cannot surprise you. The `.env` loader applies the first declaration of a
+key, so delete any existing line instead of appending a second one:
 
 ```bash
-sed -i.bak 's|^AIRPORT_BIND_ADDR=.*|AIRPORT_BIND_ADDR=127.0.0.1:8787|' .env
+cp .env .env.bak
+grep -vE '^(# *)?AIRPORT_BIND_ADDR=' .env.bak > .env
+printf 'AIRPORT_BIND_ADDR=127.0.0.1:8787\n' >> .env
+grep -n '^AIRPORT_BIND_ADDR=' .env
 ```
+
+This works whether the example ships the key commented out, uncommented, or not
+at all. The last command prints the single resulting line, which must read
+`AIRPORT_BIND_ADDR=127.0.0.1:8787`; if it prints nothing, the edit did not apply.
 
 Put a firewall and a TLS proxy in front of anything that is not loopback. A
 plaintext bind on a non-loopback address logs a warning at startup.
@@ -143,7 +150,7 @@ to it on the host.
 
 Airport can terminate TLS itself; the CA, certificate, env file, and
 `docker-compose.tls.yml` stack are documented in
-[Self-hosting → Docker with in-process TLS](docs/self-hosting.md#docker-with-in-process-tls).
+[Self-hosting → Docker with in-process TLS](docs/self-hosting.md#run-the-container-with-in-process-tls).
 
 ## It works if...
 
