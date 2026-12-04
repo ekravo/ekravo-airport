@@ -13,6 +13,19 @@ pub enum ClientFrame {
     Ping(PingFrame),
 }
 
+/// A fixed description for a `serde_json` decode failure.
+///
+/// serde's own error text quotes the offending value, so echoing it back would
+/// put peer-controlled bytes into a message that is logged and returned to the
+/// client. Only the (bounded, numeric) source position is kept.
+fn malformed(error: &serde_json::Error) -> ProtocolError {
+    ProtocolError::Invalid(format!(
+        "malformed JSON at line {} column {}",
+        error.line(),
+        error.column()
+    ))
+}
+
 /// Parse one inbound text frame.
 ///
 /// The frame is rejected before the body is decoded if it is too large or speaks
@@ -27,33 +40,28 @@ pub fn decode_client_frame(
             limit: MAX_PROTOCOL_FRAME_BYTES,
         });
     }
-    let header: FrameHeader =
-        serde_json::from_str(raw).map_err(|error| ProtocolError::Invalid(error.to_string()))?;
+    let header: FrameHeader = serde_json::from_str(raw).map_err(|error| malformed(&error))?;
     if header.v != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(header.v));
     }
     match header.kind.as_str() {
         "hello" => {
-            let frame: HelloFrame =
-                serde_json::from_str(raw).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+            let frame: HelloFrame = serde_json::from_str(raw).map_err(|e| malformed(&e))?;
             frame.validate()?;
             Ok(ClientFrame::Hello(frame))
         }
         "msg" => {
-            let frame: OutboundMessage =
-                serde_json::from_str(raw).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+            let frame: OutboundMessage = serde_json::from_str(raw).map_err(|e| malformed(&e))?;
             frame.validate(max_payload_bytes)?;
             Ok(ClientFrame::Message(frame))
         }
         "ack" => {
-            let frame: AckFrame =
-                serde_json::from_str(raw).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+            let frame: AckFrame = serde_json::from_str(raw).map_err(|e| malformed(&e))?;
             frame.validate()?;
             Ok(ClientFrame::Ack(frame))
         }
         "ping" => {
-            let frame: PingFrame =
-                serde_json::from_str(raw).map_err(|e| ProtocolError::Invalid(e.to_string()))?;
+            let frame: PingFrame = serde_json::from_str(raw).map_err(|e| malformed(&e))?;
             Ok(ClientFrame::Ping(frame))
         }
         _ => Err(ProtocolError::UnknownFrameType),
@@ -120,5 +128,20 @@ mod tests {
             decode_client_frame(&huge, 1024),
             Err(ProtocolError::FrameTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn decode_errors_never_echo_peer_controlled_text() {
+        // A kilobyte of attacker-chosen text in a field that must be a number.
+        // serde's own message would quote all of it; ours must not.
+        let raw = format!(r#"{{"v":"{}","type":"ping"}}"#, "A".repeat(1024));
+        let error = decode_client_frame(&raw, 1024).expect_err("a string version is invalid");
+        let rendered = error.to_string();
+        assert!(
+            rendered.len() < 100,
+            "error message is {} bytes: {rendered}",
+            rendered.len()
+        );
+        assert!(!rendered.contains("AAAA"), "peer text echoed: {rendered}");
     }
 }

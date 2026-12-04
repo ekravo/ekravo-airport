@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use airport_server::db;
 use airport_server::store::{
-    self, CreateDeviceOutcome, CreateUserOutcome, DeviceRow, InsertOutcome, NewMessage,
+    self, CreateDeviceOutcome, CreateUserOutcome, DeviceRow, InsertOutcome, NewMessage, StoreError,
 };
 
 struct TempDatabase {
@@ -260,5 +260,255 @@ async fn concurrent_inserts_and_acks_do_not_lose_messages_to_busy_snapshot() {
 
     // Close the pool before the temp-directory guard runs. On Windows an open
     // SQLite handle prevents the test from removing its own database.
+    pool.close().await;
+}
+
+/// Create one user and one device so mailbox tests can target a real row.
+async fn seed_device(pool: &sqlx::SqlitePool, user_id: &str, device_id: &str) {
+    store::create_user(
+        pool,
+        user_id,
+        &format!("{user_id}@example.com"),
+        "hash",
+        None,
+    )
+    .await
+    .expect("user");
+    store::create_device(
+        pool,
+        &DeviceRow {
+            id: device_id.to_string(),
+            user_id: user_id.to_string(),
+            name: "Mailbox device".to_string(),
+            platform: Some("test".to_string()),
+            public_key: None,
+            credential_hash: "hash".to_string(),
+            credential_prefix: "prefix".to_string(),
+            created_at: 1,
+            last_seen_at: None,
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("device");
+}
+
+#[tokio::test]
+async fn expired_messages_still_count_toward_the_mailbox_cap() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_ttl", "dev_ttl").await;
+
+    // A sender chooses `ttlMs`. With `ttlMs: 0` every row is born expired, so an
+    // expiry-aware depth would never reach the cap and the mailbox would grow
+    // until the retention sweep.
+    let queue_limit = 3;
+    let expired_at = 1;
+    for index in 0..queue_limit {
+        let id = format!("ttl-row-{index}");
+        let msg_id = format!("ttl-msg-{index}");
+        let outcome = store::insert_message(
+            &pool,
+            NewMessage {
+                id: &id,
+                target_device_id: "dev_ttl",
+                sender_key: "user:usr_ttl",
+                sender_user_id: "usr_ttl",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: &msg_id,
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: Some(expired_at),
+                queue_limit,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("insert {msg_id} failed: {error}"));
+        assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+    }
+
+    let error = match store::insert_message(
+        &pool,
+        NewMessage {
+            id: "ttl-row-overflow",
+            target_device_id: "dev_ttl",
+            sender_key: "user:usr_ttl",
+            sender_user_id: "usr_ttl",
+            sender_device_id: None,
+            sender_connection_id: None,
+            sender_public_key: None,
+            msg_id: "ttl-msg-overflow",
+            event: "chat.send",
+            content_type: "text",
+            payload: "payload",
+            enc: None,
+            reply_to: None,
+            expires_at: Some(expired_at),
+            queue_limit,
+        },
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("an expired backlog must still trip the cap"),
+    };
+    assert!(
+        matches!(error, StoreError::MailboxFull),
+        "expected MailboxFull, got {error}"
+    );
+
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .expect("message count");
+    assert_eq!(stored, queue_limit, "the rejected insert stored nothing");
+
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_deletes_in_batches_and_keeps_accepting_inserts() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_cleanup", "dev_cleanup").await;
+
+    // More than one 500-row batch, so the loop has to run at least twice.
+    let stale = 1_200;
+    for index in 0..stale {
+        let id = format!("stale-row-{index}");
+        let msg_id = format!("stale-msg-{index}");
+        store::insert_message(
+            &pool,
+            NewMessage {
+                id: &id,
+                target_device_id: "dev_cleanup",
+                sender_key: "user:usr_cleanup",
+                sender_user_id: "usr_cleanup",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: &msg_id,
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100_000,
+            },
+        )
+        .await
+        .expect("insert stale row");
+    }
+    sqlx::query("UPDATE messages SET created_at = 1")
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+
+    // A concurrent insert must not be starved by the delete: batching plus
+    // `yield_now` leaves the write lock reachable between statements.
+    let insert_pool = pool.clone();
+    let inserter = tokio::spawn(async move {
+        store::insert_message(
+            &insert_pool,
+            NewMessage {
+                id: "fresh-row",
+                target_device_id: "dev_cleanup",
+                sender_key: "user:usr_cleanup",
+                sender_user_id: "usr_cleanup",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: "fresh-msg",
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100_000,
+            },
+        )
+        .await
+    });
+
+    store::cleanup(&pool, 60).await.expect("cleanup");
+    let outcome = inserter
+        .await
+        .expect("insert task")
+        .expect("an insert during cleanup must still succeed");
+    assert!(matches!(outcome, InsertOutcome::Inserted(_)));
+
+    let stale_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE created_at < 1000")
+            .fetch_one(&pool)
+            .await
+            .expect("stale count");
+    assert_eq!(stale_left, 0, "cleanup removed every stale batch");
+
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .expect("message count");
+    assert_eq!(total, 1, "only the concurrent insert survives");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn ack_by_msg_id_clears_the_oldest_duplicate() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_dupe", "dev_dupe").await;
+
+    // Two senders reuse the same `msgId`; replay hands them out in `seq` order.
+    for (index, sender) in ["user:usr_dupe", "user:usr_other"].iter().enumerate() {
+        let id = format!("dupe-row-{index}");
+        store::insert_message(
+            &pool,
+            NewMessage {
+                id: &id,
+                target_device_id: "dev_dupe",
+                sender_key: sender,
+                sender_user_id: "usr_dupe",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: "shared-msg-id",
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100,
+            },
+        )
+        .await
+        .expect("insert duplicate");
+    }
+
+    let acked = store::ack_message_by_msg_id(&pool, "dev_dupe", "shared-msg-id")
+        .await
+        .expect("ack")
+        .expect("a row was acknowledged");
+    assert_eq!(acked.seq, 1, "the row delivered first is the one acked");
+    assert_eq!(acked.sender_key, "user:usr_dupe");
+
+    let unacked: Vec<i64> =
+        sqlx::query_scalar("SELECT seq FROM messages WHERE acked_at IS NULL ORDER BY seq")
+            .fetch_all(&pool)
+            .await
+            .expect("unacked rows");
+    assert_eq!(unacked, vec![2], "exactly one duplicate remains pending");
+
     pool.close().await;
 }
