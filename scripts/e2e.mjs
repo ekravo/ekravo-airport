@@ -29,6 +29,17 @@
  * must have exactly one stored row with `acked_at` set, one delivered receipt,
  * and no duplicate application replies.
  *
+ * Teardown is deliberately mixed. Odd cycles `SIGKILL` the device, so the
+ * server sees a socket that died mid-flight rather than an orderly EOF; even
+ * cycles keep the graceful `SIGTERM` path. The restart phase likewise `SIGKILL`s
+ * the server (`restartServer({ crash: true })` asserts a non-zero exit) so
+ * restart-replay proves recovery from an unclean stop, not just a clean one.
+ *
+ * Interrupts clean up after themselves: the parent and the runner both install
+ * `SIGINT`/`SIGTERM`/`exit` handlers that `SIGKILL` every tracked child process
+ * and remove the work directory, including the generated CA and server private
+ * keys. An aborted run must not orphan a server, a device, or a key.
+ *
  * Two observables need a note:
  *   - A message sent while the device is closing can legitimately be delivered
  *     to the dying socket and replayed after reconnect. Its echo reply may be
@@ -44,6 +55,7 @@
  *   E2E_MODES=plaintext,tls   transports to run (default: both)
  *   E2E_CYCLES=8              disconnect/send interleavings per transport
  *   E2E_KEEP=1                keep the temporary work directory on exit
+ *   E2E_TIMEOUT_MS=1800000    wall-clock deadline for the runner (default: 30m)
  */
 
 import assert from "node:assert/strict";
@@ -60,10 +72,70 @@ const IS_RUNNER = process.argv.includes("--run");
 const POLL_MS = 25;
 const WAIT_MS = 30_000;
 const PROCESS_WAIT_MS = 15_000;
+const SIGKILL_WAIT_MS = 5_000;
+const RUNNER_TIMEOUT_MS = 30 * 60_000;
 const LOG_LIMIT = 40_000;
 
 const log = (message) => console.log(`[e2e] ${message}`);
 const warn = (message) => console.error(`[e2e] ${message}`);
+
+// Children the parent has started and work directories it has created. Both are
+// drained by the interrupt handlers below, so aborting a run cannot leave a
+// runner, a server, a device, or a directory of private keys behind.
+const parentChildren = new Set();
+const parentDirs = new Set();
+
+function trackChild(proc) {
+  parentChildren.add(proc);
+  proc.once("exit", () => parentChildren.delete(proc));
+  return proc;
+}
+
+function killChildTree(proc) {
+  try {
+    // The runner is spawned detached, so its pid is also the process group id:
+    // a negative pid reaches the server and the devices it started too.
+    if (process.platform !== "win32" && proc.pid) process.kill(-proc.pid, "SIGKILL");
+    else proc.kill("SIGKILL");
+  } catch {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+}
+
+function killParentChildren() {
+  for (const proc of [...parentChildren]) killChildTree(proc);
+  parentChildren.clear();
+}
+
+function removeWorkDirs() {
+  for (const directory of [...parentDirs]) {
+    parentDirs.delete(directory);
+    try {
+      fs.rmSync(directory, { recursive: true, force: true });
+    } catch {
+      // Best effort: the interrupt path must still exit.
+    }
+  }
+}
+
+function installParentSignalHandlers() {
+  const interrupt = (signal) => {
+    warn(`interrupted by ${signal}; killing child processes and removing work directories`);
+    killParentChildren();
+    removeWorkDirs();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.on("SIGINT", () => interrupt("SIGINT"));
+  process.on("SIGTERM", () => interrupt("SIGTERM"));
+  process.on("exit", () => {
+    killParentChildren();
+    if (process.env.E2E_KEEP !== "1") removeWorkDirs();
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Parent: build, certificates, re-exec
@@ -73,16 +145,41 @@ async function orchestrate() {
   const keep = process.env.E2E_KEEP === "1";
   const modes = parseModes(process.env.E2E_MODES);
   const cycles = parseCycles(process.env.E2E_CYCLES);
+  const timeout = parseTimeout(process.env.E2E_TIMEOUT_MS);
   const work = fs.mkdtempSync(path.join(ROOT, ".e2e-"));
+  parentDirs.add(work);
+  installParentSignalHandlers();
   let status = 1;
 
   try {
     log(`workspace: ${ROOT}`);
     log(`work directory: ${work}`);
-    buildEverything(work);
+    await buildEverything(work);
     const tls = makeCertificates(path.join(work, "tls"));
+    status = await runRunner({ work, tls, modes, cycles, timeout });
+  } catch (error) {
+    warn(error instanceof Error ? error.stack ?? error.message : String(error));
+    status = 1;
+  } finally {
+    if (keep) {
+      log(`kept work directory: ${work}`);
+      parentDirs.delete(work);
+    } else {
+      parentDirs.delete(work);
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  }
+  process.exit(status);
+}
 
-    const child = spawnSync(
+// The runner is spawned asynchronously rather than with `spawnSync`: a blocked
+// event loop cannot run the signal handlers above, so a `spawnSync` runner would
+// swallow `SIGINT` for the whole (many-minute) run and orphan every process it
+// started. The wall-clock deadline below replaces what `spawnSync`'s `timeout`
+// would have provided.
+async function runRunner({ work, tls, modes, cycles, timeout }) {
+  const child = trackChild(
+    spawn(
       process.execPath,
       ["--experimental-sqlite", fileURLToPath(import.meta.url), "--run"],
       {
@@ -99,21 +196,27 @@ async function orchestrate() {
         },
         stdio: "inherit",
         windowsHide: true,
+        // Its own process group, so one SIGKILL can reach the runner and the
+        // server and devices it started.
+        detached: process.platform !== "win32",
       },
-    );
-    if (child.error) throw child.error;
-    status = child.status ?? 1;
-  } catch (error) {
-    warn(error instanceof Error ? error.stack ?? error.message : String(error));
-    status = 1;
-  } finally {
-    if (keep) {
-      log(`kept work directory: ${work}`);
-    } else {
-      fs.rmSync(work, { recursive: true, force: true });
-    }
-  }
-  process.exit(status);
+    ),
+  );
+  return new Promise((resolve, reject) => {
+    const deadline = setTimeout(() => {
+      warn(`runner exceeded ${timeout}ms; killing it`);
+      killChildTree(child);
+    }, timeout);
+    child.once("error", (error) => {
+      clearTimeout(deadline);
+      reject(error);
+    });
+    child.once("exit", (code, signal) => {
+      clearTimeout(deadline);
+      if (signal) warn(`runner terminated by ${signal}`);
+      resolve(code ?? 1);
+    });
+  });
 }
 
 function parseModes(raw) {
@@ -139,44 +242,63 @@ function parseCycles(raw) {
   return cycles;
 }
 
+function parseTimeout(raw) {
+  if (raw === undefined || raw === "") return RUNNER_TIMEOUT_MS;
+  const timeout = Number.parseInt(raw, 10);
+  if (!Number.isInteger(timeout) || timeout < 60_000) {
+    throw new Error("E2E_TIMEOUT_MS must be an integer of at least 60000");
+  }
+  return timeout;
+}
+
 function npmCommand() {
   return process.platform === "win32" ? "npm.cmd" : "npm";
 }
 
 function runCommand(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    cwd: options.cwd ?? ROOT,
-    env: { ...process.env, ...(options.env ?? {}) },
-    stdio: "inherit",
-    // Node's direct spawn of a `.cmd` shim is rejected on Windows; the shell
-    // form is the supported invocation for npm there.
-    shell: process.platform === "win32" && /\.[cC][mM][dD]$/.test(command),
-    windowsHide: true,
+  return new Promise((resolve, reject) => {
+    const child = trackChild(
+      spawn(command, args, {
+        cwd: options.cwd ?? ROOT,
+        env: { ...process.env, ...(options.env ?? {}) },
+        stdio: "inherit",
+        // Node's direct spawn of a `.cmd` shim is rejected on Windows; the shell
+        // form is the supported invocation for npm there.
+        shell: process.platform === "win32" && /\.[cC][mM][dD]$/.test(command),
+        windowsHide: true,
+      }),
+    );
+    let settled = false;
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`could not run ${command}: ${error.message}`));
+    });
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0) resolve();
+      else reject(new Error(`${command} ${args.join(" ")} failed with exit code ${code ?? signal}`));
+    });
   });
-  if (result.error) {
-    throw new Error(`could not run ${command}: ${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    throw new Error(`${command} ${args.join(" ")} failed with exit code ${result.status}`);
-  }
 }
 
-function buildEverything(work) {
+async function buildEverything(work) {
   const tempEnv = {
     TMP: work,
     TEMP: work,
     npm_config_cache: path.join(work, "npm-cache"),
   };
   log("building release binaries (cargo build --release --locked --workspace)");
-  runCommand("cargo", ["build", "--release", "--locked", "--workspace"], {
+  await runCommand("cargo", ["build", "--release", "--locked", "--workspace"], {
     env: tempEnv,
   });
   log("installing and building the TypeScript SDK");
-  runCommand(npmCommand(), ["ci", "--no-audit", "--no-fund"], {
+  await runCommand(npmCommand(), ["ci", "--no-audit", "--no-fund"], {
     cwd: SDK_DIR,
     env: tempEnv,
   });
-  runCommand(npmCommand(), ["run", "build"], {
+  await runCommand(npmCommand(), ["run", "build"], {
     cwd: SDK_DIR,
     env: tempEnv,
   });
@@ -276,7 +398,47 @@ function makeCertificates(directory) {
 // Runner
 // ---------------------------------------------------------------------------
 
+// Every live child process the runner started. Drained by the interrupt
+// handlers below so an aborted run leaves neither a server nor a device behind.
+const LIVE_PROCESSES = new Set();
+
+function installRunnerSignalHandlers() {
+  const interrupt = (signal) => {
+    for (const proc of [...LIVE_PROCESSES]) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    LIVE_PROCESSES.clear();
+    const root = process.env.E2E_ROOT;
+    if (root) {
+      try {
+        fs.rmSync(root, { recursive: true, force: true });
+      } catch {
+        // Best effort: the interrupt path must still exit.
+      }
+    }
+    warn(`${signal}: killed child processes and removed ${root ?? "the work directory"}`);
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.on("SIGINT", () => interrupt("SIGINT"));
+  process.on("SIGTERM", () => interrupt("SIGTERM"));
+  process.on("exit", () => {
+    for (const proc of [...LIVE_PROCESSES]) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    LIVE_PROCESSES.clear();
+  });
+}
+
 async function runHarness() {
+  installRunnerSignalHandlers();
   const { DatabaseSync } = await import("node:sqlite");
   const sdk = await import(pathToFileURL(path.join(SDK_DIR, "dist", "index.js")).href);
   const { AirportClient } = sdk;
@@ -426,7 +588,7 @@ class Scenario {
 
     console.log(
       `PASS [${this.mode}]: raw + SDK text/binary, grants, ${this.cycles} disconnect races, ` +
-        "restart replay, revocation",
+        "crash restart replay, revocation",
     );
   }
 
@@ -502,15 +664,30 @@ class Scenario {
     log(`${this.mode}: server healthy`);
   }
 
-  async stopServer() {
-    if (!this.server) return;
+  async stopServer(options = {}) {
+    if (!this.server) return undefined;
     const proc = this.server;
     this.server = null;
-    await this.killProcess(proc);
+    return this.killProcess(proc, options);
   }
 
-  async restartServer() {
-    await this.stopServer();
+  // `crash: true` SIGKILLs the server instead of letting it shut down: no pool
+  // close, no WAL checkpoint, no close frames. The queued message that survives
+  // the restart then proves replay works after an unclean stop.
+  async restartServer(options = {}) {
+    const crash = options.crash === true;
+    const exitInfo = await this.stopServer({ signal: crash ? "SIGKILL" : "SIGTERM" });
+    if (crash) {
+      assert.ok(exitInfo, "crashed server reported an exit status");
+      assert.notEqual(
+        exitInfo.code,
+        0,
+        `crashed server must not exit cleanly (got ${JSON.stringify(exitInfo)})`,
+      );
+      if (process.platform !== "win32") {
+        assert.equal(exitInfo.signal, "SIGKILL", "server was killed with SIGKILL");
+      }
+    }
     await this.startServer(false);
   }
 
@@ -604,11 +781,11 @@ class Scenario {
     });
   }
 
-  async stopDevice(device) {
-    if (!device.proc) return;
+  async stopDevice(device, options = {}) {
+    if (!device.proc) return undefined;
     const proc = device.proc;
     device.proc = null;
-    await this.killProcess(proc);
+    return this.killProcess(proc, options);
   }
 
   async findDevice(id) {
@@ -1257,9 +1434,14 @@ class Scenario {
       await this.waitDeviceState(device.id, true);
       this.assertOpen(record);
 
+      // Odd cycles die abruptly (no FIN from the process itself, no close frame,
+      // possibly mid-write); even cycles keep the graceful SIGTERM path. At
+      // least half of the cycles are crashes for any cycle count.
+      const signal = cycle % 2 === 1 ? "SIGKILL" : "SIGTERM";
+
       const raceId = this.sdkSend(record, device, "chat.send", `race ${cycle}`);
       const offlinePresence = record.events.presence.length;
-      await this.stopDevice(device);
+      await this.stopDevice(device, { signal });
 
       await waitFor(`cycle ${cycle}: offline presence`, () =>
         record.events.presence
@@ -1312,7 +1494,11 @@ class Scenario {
     }
 
     this.closeSdk(record);
-    console.log(`PASS [${this.mode}]: ${this.cycles} send/kill/queue/reconnect races`);
+    const crashes = Math.ceil(this.cycles / 2);
+    console.log(
+      `PASS [${this.mode}]: ${this.cycles} send/kill/queue/reconnect races ` +
+        `(${crashes} SIGKILL, ${this.cycles - crashes} SIGTERM)`,
+    );
   }
 
   async restartPhase() {
@@ -1330,7 +1516,7 @@ class Scenario {
 
     const laptopAlive = this.laptop.proc;
     assert.ok(laptopAlive && !laptopAlive.exitInfo, "laptop stays running across the restart");
-    await this.restartServer();
+    await this.restartServer({ crash: true });
     assert.equal(laptopAlive.exitInfo, undefined, "laptop process survives the server restart");
 
     await this.waitDeviceState(this.laptop.id, true);
@@ -1385,7 +1571,7 @@ class Scenario {
     this.postRestartRecord = after;
     this.closeSdk(queueRecord);
     console.log(
-      `PASS [${this.mode}]: restart on preserved DB, laptop reconnects, queued message acked`,
+      `PASS [${this.mode}]: crash restart on preserved DB, laptop reconnects, queued message acked`,
     );
   }
 
@@ -1463,27 +1649,36 @@ class Scenario {
     proc.stderr?.on("data", append);
     proc.on("exit", (code, signal) => {
       proc.exitInfo = { code, signal };
+      LIVE_PROCESSES.delete(proc);
     });
     proc.on("error", (error) => {
       proc.spawnError = error;
       proc.logText = tail(`${proc.logText}\nspawn error: ${error.stack ?? error.message}`);
     });
     this.processes.add(proc);
+    LIVE_PROCESSES.add(proc);
     return proc;
   }
 
+  // `signal` defaults to SIGTERM (a graceful stop). `SIGKILL` makes the kernel
+  // tear the socket down under the peer instead of the process closing it, which
+  // is the only way to exercise the server's abrupt-disconnect path. The returned
+  // exit status lets callers assert how the process actually died.
   async killProcess(proc, options = {}) {
     if (!proc || proc.exitInfo) {
       this.processes.delete(proc);
-      return;
+      LIVE_PROCESSES.delete(proc);
+      return proc?.exitInfo;
     }
+    const signal = options.signal ?? "SIGTERM";
+    const grace = signal === "SIGKILL" ? SIGKILL_WAIT_MS : PROCESS_WAIT_MS;
     try {
-      proc.kill();
+      proc.kill(signal);
     } catch {
       // The process may already be gone.
     }
     try {
-      await waitFor(`${proc.name} to exit`, () => proc.exitInfo, PROCESS_WAIT_MS);
+      await waitFor(`${proc.name} to exit after ${signal}`, () => proc.exitInfo, grace);
     } catch {
       try {
         proc.kill("SIGKILL");
@@ -1491,7 +1686,7 @@ class Scenario {
         // Best effort.
       }
       try {
-        await waitFor(`${proc.name} to exit after SIGKILL`, () => proc.exitInfo, 5_000);
+        await waitFor(`${proc.name} to exit after SIGKILL`, () => proc.exitInfo, SIGKILL_WAIT_MS);
       } catch {
         if (!options.quiet) {
           throw new Error(`${proc.name} did not exit after SIGKILL`);
@@ -1499,6 +1694,8 @@ class Scenario {
       }
     }
     this.processes.delete(proc);
+    LIVE_PROCESSES.delete(proc);
+    return proc.exitInfo;
   }
 }
 
