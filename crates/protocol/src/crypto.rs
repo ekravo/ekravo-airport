@@ -110,6 +110,120 @@ mod tests {
         assert!(validate_public_key(&B64.encode([7u8; 32])).is_ok());
     }
 
+    /// Build an otherwise-valid encryption header, so a test can break exactly
+    /// one field and be sure the reported error belongs to that field.
+    fn valid_enc() -> Encryption {
+        Encryption {
+            alg: E2EE_ALG.into(),
+            epk: B64.encode([9u8; PUBLIC_KEY_BYTES]),
+            nonce: B64.encode([1u8; NONCE_BYTES]),
+            plain_type: None,
+        }
+    }
+
+    #[test]
+    fn rejects_bad_nonce_and_payload_base64() {
+        // Sanity: the baseline header and payload are accepted, otherwise the
+        // failures below would not prove anything about the branch under test.
+        let enc = valid_enc();
+        let payload = B64.encode([0u8; 32]);
+        assert!(validate_encryption(&enc, &payload).is_ok());
+
+        // Branch 1: the nonce is not base64 at all.
+        let mut bad_nonce = valid_enc();
+        bad_nonce.nonce = "not base64!!".into();
+        assert_eq!(
+            validate_encryption(&bad_nonce, &payload),
+            Err(ProtocolError::InvalidEncryption(
+                "nonce is not valid base64".into()
+            ))
+        );
+
+        // Branch 2: the nonce decodes but is not 12 bytes.
+        for length in [0usize, NONCE_BYTES - 1, NONCE_BYTES + 1] {
+            let mut short_nonce = valid_enc();
+            short_nonce.nonce = B64.encode(vec![1u8; length]);
+            let error = validate_encryption(&short_nonce, &payload)
+                .expect_err("a nonce of the wrong length is rejected");
+            assert_eq!(
+                error,
+                ProtocolError::InvalidEncryption("nonce must be 12 bytes".into())
+            );
+            assert_eq!(
+                error.to_string(),
+                "invalid encryption header: nonce must be 12 bytes"
+            );
+        }
+
+        // Branch 3: the payload is not base64. The header is valid here, so
+        // this can only fail on the payload decode.
+        let error = validate_encryption(&valid_enc(), "not base64!!")
+            .expect_err("a non-base64 payload is rejected");
+        assert_eq!(
+            error,
+            ProtocolError::InvalidEncryption("payload is not valid base64".into())
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid encryption header: payload is not valid base64"
+        );
+
+        // A payload that decodes but cannot carry a GCM tag is a separate,
+        // also-unreached branch.
+        assert_eq!(
+            validate_encryption(&valid_enc(), &B64.encode([0u8; 15])),
+            Err(ProtocolError::InvalidEncryption(
+                "ciphertext is shorter than an authentication tag".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn nonce_and_payload_errors_never_echo_the_peer_supplied_text() {
+        // Peer-controlled inputs are the algorithm name, the ephemeral key, the
+        // nonce, and the payload. None of them may appear in a rendered error.
+        let secret_nonce = "NONCE".repeat(100);
+        let mut enc = valid_enc();
+        enc.nonce = secret_nonce.clone();
+        let error = validate_encryption(&enc, &B64.encode([0u8; 32]))
+            .expect_err("an undecodable nonce is rejected");
+        let rendered = error.to_string();
+        assert!(
+            rendered.len() < 100,
+            "error message is {} bytes: {rendered}",
+            rendered.len()
+        );
+        assert!(!rendered.contains("NONCE"), "peer text echoed: {rendered}");
+
+        // `*` is outside the base64 alphabet, so this is genuinely undecodable
+        // while still containing a recognisable marker string.
+        let secret_payload = "PAYLOAD*".repeat(100);
+        let error = validate_encryption(&valid_enc(), &secret_payload)
+            .expect_err("an undecodable payload is rejected");
+        let rendered = error.to_string();
+        assert!(
+            rendered.len() < 100,
+            "error message is {} bytes: {rendered}",
+            rendered.len()
+        );
+        assert!(
+            !rendered.contains("PAYLOAD"),
+            "peer text echoed: {rendered}"
+        );
+
+        // The wrong-length nonce message is formatted from a constant, not from
+        // the peer's value, so a very long nonce cannot lengthen it.
+        let mut long_nonce = valid_enc();
+        long_nonce.nonce = B64.encode(vec![1u8; 4096]);
+        let rendered = validate_encryption(&long_nonce, &B64.encode([0u8; 32]))
+            .expect_err("an oversized nonce is rejected")
+            .to_string();
+        assert_eq!(
+            rendered,
+            "invalid encryption header: nonce must be 12 bytes"
+        );
+    }
+
     #[test]
     fn rejects_wrong_algorithm_and_short_ciphertext() {
         let mut enc = Encryption {
