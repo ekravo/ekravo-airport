@@ -572,6 +572,11 @@ async fn session(
         .url
         .clone()
         .unwrap_or_else(|| format!("{ws_base}{}", ticket.path));
+    // `config.rs::validate_server` only covers the URL the user configured. An
+    // absolute `ticket.url` is built by the server, so it can pair an `https`
+    // device with `ws://` and downgrade every message in the session.
+    validate_ticket_url(&url)
+        .map_err(|error| SessionError::from_cause(FailureCause::Config, error))?;
     let connector = tls::websocket_connector(ca_cert).map_err(|error| {
         SessionError::fatal(error.context("could not prepare TLS for the WebSocket"))
     })?;
@@ -648,6 +653,34 @@ async fn fetch_ticket(
                 .context(format!("{server} did not answer with an Airport ticket")),
         )
     })
+}
+
+/// The ticket URL decides where the session's frames go. Only `wss://` is
+/// acceptable for a remote host; `ws://` is tolerated for a loopback host so a
+/// local development instance keeps working. Anything else is a configuration
+/// error the server can repeat forever, so retrying cannot fix it.
+fn validate_ticket_url(url: &str) -> Result<()> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("the server advertised the ticket URL `{url}` with no scheme; use wss://host[:port]");
+    };
+    match scheme {
+        "wss" => Ok(()),
+        "ws" => {
+            if crate::config::loopback_host(rest) {
+                Ok(())
+            } else {
+                bail!(
+                    "the server advertised the ticket URL `{url}`, which uses ws:// for a host that \
+                     is not loopback, so the device credential and every message would cross the \
+                     network in cleartext; the server must publish an https:// URL"
+                )
+            }
+        }
+        other => bail!(
+            "the server advertised the ticket URL `{url}` with the unsupported scheme `{other}`; \
+             use wss://"
+        ),
+    }
 }
 
 /// Read frames until the session ends. Every ending is reported to the caller,
@@ -1173,5 +1206,74 @@ mod tests {
 
         assert_eq!(bytes, br#"{"text":"hi"}"#);
         assert_eq!(kind, ContentType::Json);
+    }
+
+    /// A server-advertised absolute URL bypasses `config.rs::validate_server`,
+    /// so the scheme is re-checked here before anything is dialled.
+    #[test]
+    fn a_wss_ticket_url_is_accepted() {
+        for url in [
+            "wss://airport.example.com/v1/ws",
+            "wss://airport.example.com:8443/v1/ws?ticket=abc",
+            "wss://127.0.0.1:8787/v1/ws",
+        ] {
+            assert!(validate_ticket_url(url).is_ok(), "{url} must be accepted");
+        }
+    }
+
+    #[test]
+    fn a_loopback_ws_ticket_url_is_accepted() {
+        for url in [
+            "ws://127.0.0.1:8787/v1/ws",
+            "ws://localhost:8787/v1/ws",
+            "ws://LOCALHOST/v1/ws",
+            "ws://[::1]:8787/v1/ws",
+        ] {
+            assert!(validate_ticket_url(url).is_ok(), "{url} must be accepted");
+        }
+    }
+
+    /// The finding: an `https`-paired device could be pointed at `ws://` by the
+    /// server, which would carry the credential and every frame in cleartext.
+    #[test]
+    fn a_public_ws_ticket_url_is_a_fatal_config_error() {
+        for url in [
+            "ws://airport.example.com/v1/ws",
+            "ws://203.0.113.7:8787/v1/ws",
+            "ws://192.168.1.10:8787/v1/ws",
+        ] {
+            assert!(
+                validate_ticket_url(url).is_err(),
+                "{url} must be refused: a non-loopback ws:// is cleartext"
+            );
+        }
+
+        let error = SessionError::from_cause(
+            FailureCause::Config,
+            validate_ticket_url("ws://airport.example.com/v1/ws").expect_err("refused"),
+        );
+        assert!(
+            matches!(error, SessionError::Fatal(_)),
+            "a downgraded ticket URL must stop the tunnel, not retry"
+        );
+    }
+
+    #[test]
+    fn a_non_websocket_ticket_url_is_a_fatal_config_error() {
+        for url in [
+            "file:///etc/passwd",
+            "https://airport.example.com/v1/ws",
+            "http://airport.example.com/v1/ws",
+            "airport.example.com/v1/ws",
+        ] {
+            let result = validate_ticket_url(url);
+            assert!(result.is_err(), "{url} must be refused");
+            let error =
+                SessionError::from_cause(FailureCause::Config, result.expect_err("refused"));
+            assert!(
+                matches!(error, SessionError::Fatal(_)),
+                "{url} must be a fatal configuration error"
+            );
+        }
     }
 }

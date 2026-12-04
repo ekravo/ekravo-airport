@@ -399,6 +399,25 @@ export class AirportConnection {
     if (this.closed) return;
 
     const url = ticket.url ?? `${webSocketBase(this.client.baseUrl)}${ticket.path}`;
+    // `connect()` validates the configured base URL, but `ticket.url` is built by
+    // the server and can downgrade an https deployment to plaintext ws://. Refuse
+    // it outright: reconnecting would only repeat the downgrade.
+    if (this.client.baseUrl.startsWith("https:") && !url.startsWith("wss:")) {
+      this.closed = true;
+      this.stopHeartbeat();
+      this.clearConnectTimer();
+      this.setState("closed");
+      const fatal = new AirportSocketError(
+        "insecure_transport",
+        `the server advertised ${url} for an https base URL; refusing a plaintext WebSocket`,
+        undefined,
+        true,
+      );
+      this.emit("error", fatal);
+      this.readyReject(fatal);
+      this.emit("close", { reconnecting: false });
+      return;
+    }
     let socket: WebSocket;
     try {
       socket = this.client.webSocket(url);

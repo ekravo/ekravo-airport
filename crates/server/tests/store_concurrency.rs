@@ -513,3 +513,131 @@ async fn ack_by_msg_id_clears_the_oldest_duplicate() {
 
     pool.close().await;
 }
+
+/// Revoking a grant drops the grantee's unacknowledged mail, but only when the
+/// revoke actually flipped the row. The message DELETE is scoped by
+/// `(device_id, grantee_user_id)`, not by grant id, so an unconditional delete
+/// on a second (no-op) revoke would also wipe mail queued under a newer grant
+/// for the same pair.
+#[tokio::test]
+async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+
+    store::create_user(&pool, "usr_owner", "owner@example.com", "hash", None)
+        .await
+        .expect("owner");
+    store::create_user(&pool, "usr_grantee", "grantee@example.com", "hash", None)
+        .await
+        .expect("grantee");
+    store::create_device(
+        &pool,
+        &DeviceRow {
+            id: "dev_shared".to_string(),
+            user_id: "usr_owner".to_string(),
+            name: "Shared".to_string(),
+            platform: Some("test".to_string()),
+            public_key: None,
+            credential_hash: "hash".to_string(),
+            credential_prefix: "prefix".to_string(),
+            created_at: 1,
+            last_seen_at: None,
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("device");
+
+    let grant = |id: &str, created_at: i64| airport_server::store::GrantRow {
+        id: id.to_string(),
+        device_id: "dev_shared".to_string(),
+        owner_user_id: "usr_owner".to_string(),
+        grantee_user_id: "usr_grantee".to_string(),
+        label: None,
+        allowed_events: r#"["*"]"#.to_string(),
+        created_at,
+        revoked_at: None,
+    };
+
+    store::create_grant(&pool, &grant("grant_first", 1))
+        .await
+        .expect("first grant");
+
+    let queue = |id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            store::insert_message(
+                &pool,
+                NewMessage {
+                    id,
+                    target_device_id: "dev_shared",
+                    sender_key: "user:usr_grantee",
+                    sender_user_id: "usr_grantee",
+                    sender_device_id: None,
+                    sender_connection_id: None,
+                    sender_public_key: None,
+                    msg_id: id,
+                    event: "chat.send",
+                    content_type: "text",
+                    payload: "payload",
+                    enc: None,
+                    reply_to: None,
+                    expires_at: None,
+                    queue_limit: 100,
+                },
+            )
+            .await
+            .expect("insert message");
+        }
+    };
+
+    let pending = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM messages WHERE acked_at IS NULL AND target_device_id = 'dev_shared'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("pending count")
+        }
+    };
+
+    queue("msg-before-first-revoke").await;
+    assert_eq!(pending().await, 1);
+
+    assert!(
+        store::revoke_grant(&pool, "grant_first")
+            .await
+            .expect("revoke"),
+        "the first revoke flips the row"
+    );
+    assert_eq!(
+        pending().await,
+        0,
+        "revoking the live grant drops that grantee's unacked mail"
+    );
+
+    // `grants_active` is a partial unique index, so re-granting the same pair is
+    // legal and yields a new id.
+    store::create_grant(&pool, &grant("grant_second", 2))
+        .await
+        .expect("second grant");
+    queue("msg-after-second-grant").await;
+    assert_eq!(pending().await, 1);
+
+    assert!(
+        !store::revoke_grant(&pool, "grant_first")
+            .await
+            .expect("repeat revoke"),
+        "revoking an already-revoked grant reports no change"
+    );
+    assert_eq!(
+        pending().await,
+        1,
+        "a no-op revoke must not delete mail queued under the newer grant"
+    );
+
+    pool.close().await;
+}

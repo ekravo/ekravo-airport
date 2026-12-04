@@ -202,7 +202,7 @@ fn restrict_dir(path: &std::path::Path) -> Result<()> {
 
 /// True when `rest` (the part after `scheme://`) names a host on this machine:
 /// `localhost`, or any loopback IP such as `127.0.0.1`, `127.0.0.53`, or `[::1]`.
-fn loopback_host(rest: &str) -> bool {
+pub(crate) fn loopback_host(rest: &str) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority
         .rsplit_once('@')
