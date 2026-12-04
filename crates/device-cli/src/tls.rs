@@ -65,3 +65,34 @@ pub fn websocket_connector(ca: Option<&Path>) -> Result<Option<Connector>> {
 
     Ok(Some(Connector::Rustls(Arc::new(config))))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a `--ca-cert` the connector is `None`, and the socket is opened
+    /// by `tokio-tungstenite`, which builds a `ClientConfig` with
+    /// `ClientConfig::builder()`. That call panics when rustls cannot pick a
+    /// provider, which is exactly the state of this workspace (both `ring` and
+    /// `aws_lc_rs` are compiled in). `main()` installs one explicitly; do the
+    /// same here and prove the no-CA path builds instead of panicking.
+    #[test]
+    fn no_ca_connector_builds_with_the_process_provider() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        assert!(
+            websocket_connector(None)
+                .expect("the no-CA connector must not fail")
+                .is_none(),
+            "no CA means the platform roots are used, not a pinned store"
+        );
+
+        // The builder the no-CA path ends up in (the root store contents do not
+        // matter: the panic happens while resolving the crypto provider).
+        // This is the call that used to panic.
+        let config = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        assert!(config.alpn_protocols.is_empty());
+    }
+}

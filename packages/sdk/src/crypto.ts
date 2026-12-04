@@ -56,10 +56,23 @@ export function identityFromSecretKey(secretKey: Uint8Array): Identity {
   }
   // Copy so callers cannot mutate the key after the fact.
   const copy = new Uint8Array(secretKey);
-  return {
-    secretKey: copy,
+  const identity = {
     publicKey: toBase64(x25519.getPublicKey(copy)),
-  };
+  } as Identity;
+  // A plain data property would put the long-term private key into
+  // `JSON.stringify(identity)` and into every `console.log(client)` bug report.
+  // Keep it readable as `identity.secretKey` but out of enumeration.
+  Object.defineProperty(identity, "secretKey", {
+    value: copy,
+    enumerable: false,
+    writable: false,
+  });
+  Object.defineProperty(identity, Symbol.for("nodejs.util.inspect.custom"), {
+    value: () => ({ publicKey: identity.publicKey }),
+    enumerable: false,
+    writable: false,
+  });
+  return identity;
 }
 
 /** Restore an identity from the base64 secret produced by `exportSecret`. */
