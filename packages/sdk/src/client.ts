@@ -334,7 +334,7 @@ export class AirportConnection {
   ack(msgId: string, seq?: number): void {
     const frame: Record<string, unknown> = { v: 1, type: "ack", msgId };
     if (seq !== undefined) frame.seq = seq;
-    this.sendFrame(frame);
+    this.trySendFrame(frame);
   }
 
   close(): void {
@@ -425,7 +425,19 @@ export class AirportConnection {
       });
     });
     socket.addEventListener("message", (event) => {
-      this.onFrame(String(event.data));
+      try {
+        this.onFrame(String(event.data));
+      } catch (error) {
+        // An exception thrown from an EventTarget listener is rethrown as an
+        // uncaught exception on a later tick, which exits a Node process.
+        this.emit(
+          "error",
+          new AirportSocketError(
+            "frame_failed",
+            error instanceof Error ? error.message : "the frame could not be handled",
+          ),
+        );
+      }
     });
     socket.addEventListener("close", () => this.onSocketClosed());
     socket.addEventListener("error", () => {
@@ -434,6 +446,10 @@ export class AirportConnection {
   }
 
   private onFrame(raw: string): void {
+    // A socket keeps dispatching frames it had already received after `close()`
+    // or `revoked` has torn the session down. Nothing may be emitted for them.
+    if (this.closed) return;
+
     let frame: ServerFrame;
     try {
       frame = JSON.parse(raw) as ServerFrame;
@@ -507,12 +523,12 @@ export class AirportConnection {
     // which are the ones that can be replayed, stay in the set.
     if (this.seen.size >= 4096) this.seen.clear();
     this.seen.add(dedupeKey);
-    if (this.options.autoAck !== false) this.ack(frame.msgId, frame.seq);
 
     let decoded: DecodedMessage;
     try {
       decoded = this.decode(frame);
     } catch (error) {
+      // Not acked: the server has to redeliver what this client could not read.
       this.emit(
         "error",
         new AirportSocketError(
@@ -523,6 +539,9 @@ export class AirportConnection {
       );
       return;
     }
+
+    // Only a message that decoded is acknowledged as delivered.
+    if (this.options.autoAck !== false) this.ack(frame.msgId, frame.seq);
 
     if (frame.replyTo) {
       const pending = this.pending.get(frame.replyTo);
@@ -584,6 +603,26 @@ export class AirportConnection {
     socket.send(JSON.stringify(frame));
   }
 
+  /**
+   * Best-effort send for bookkeeping frames (acks, pings).
+   *
+   * These are emitted from paths that run after a socket has already started
+   * closing — a frame the runtime had buffered, a heartbeat tick racing a
+   * close. Throwing there escapes the `message` listener as an uncaught
+   * exception and terminates a Node process, so the failure is reported as
+   * `false` instead.
+   */
+  private trySendFrame(frame: Record<string, unknown>): boolean {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== 1) return false;
+    try {
+      socket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private onSocketClosed(): void {
     this.clearConnectTimer();
     this.stopHeartbeat();
@@ -624,11 +663,8 @@ export class AirportConnection {
     this.stopHeartbeat();
     const period = Math.max(5_000, Math.min(intervalMs || 25_000, 30_000));
     this.heartbeat = setInterval(() => {
-      try {
-        this.sendFrame({ v: 1, type: "ping" });
-      } catch {
-        // The close handler will reconnect.
-      }
+      // The close handler will reconnect if this fails.
+      this.trySendFrame({ v: 1, type: "ping" });
     }, period);
     (this.heartbeat as { unref?: () => void }).unref?.();
   }

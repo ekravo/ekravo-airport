@@ -90,6 +90,12 @@ struct TicketResponse {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // This workspace links rustls with both `ring` (via reqwest) and
+    // `aws_lc_rs` (this crate's own default features), so rustls cannot pick a
+    // provider on its own and `ClientConfig::builder()` panics. Install one
+    // process-wide default before any TLS object is constructed, which is what
+    // makes the `wss://`-without-`--ca-cert` path work at all.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     match cli.command {
         Command::Pair {

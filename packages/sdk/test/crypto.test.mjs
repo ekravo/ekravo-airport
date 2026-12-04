@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { inspect } from "node:util";
 
 import { gcm } from "@noble/ciphers/aes";
 import { x25519 } from "@noble/curves/ed25519";
@@ -112,4 +113,20 @@ test("tampered ciphertext and headers are rejected", () => {
       "chat.send",
     ),
   );
+});
+
+test("a private key stays out of JSON.stringify and console.log", () => {
+  const identity = generateIdentity();
+  const serialized = JSON.stringify(identity);
+
+  assert.equal(serialized.includes("secretKey"), false);
+  assert.equal(serialized, JSON.stringify({ publicKey: identity.publicKey }));
+  assert.deepEqual(Object.keys(identity), ["publicKey"]);
+  assert.equal(inspect(identity).includes("secretKey"), false);
+
+  // Direct property access still works: the secret round-trips unchanged.
+  assert.equal(identity.secretKey.length, 32);
+  const restored = identityFromSecret(exportSecret(identity));
+  assert.deepEqual(restored.secretKey, identity.secretKey);
+  assert.equal(restored.publicKey, identity.publicKey);
 });

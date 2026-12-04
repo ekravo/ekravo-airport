@@ -10,6 +10,7 @@ class FakeWebSocket {
     this.url = url;
     this.listeners = new Map();
     this.readyState = 0;
+    this.sent = [];
     FakeWebSocket.instances.push(this);
   }
 
@@ -19,12 +20,52 @@ class FakeWebSocket {
     this.listeners.set(type, handlers);
   }
 
-  send() {}
+  dispatch(type, event = {}) {
+    for (const handler of this.listeners.get(type) ?? []) handler(event);
+  }
+
+  /** Move the socket to OPEN and let the client send its `hello`. */
+  open() {
+    this.readyState = 1;
+    this.dispatch("open", {});
+  }
+
+  /** Deliver one server frame to the client, as a browser would. */
+  receive(frame) {
+    this.dispatch("message", { data: JSON.stringify(frame) });
+  }
+
+  send(data) {
+    this.sent.push(JSON.parse(String(data)));
+  }
 
   close() {
     this.readyState = 3;
-    for (const handler of this.listeners.get("close") ?? []) handler({});
+    this.dispatch("close", {});
   }
+}
+
+function welcomeFrame() {
+  return {
+    v: 1,
+    type: "welcome",
+    protocolVersion: 1,
+    connectionId: "conn_1",
+    userId: "usr_1",
+    role: "client",
+    serverTime: 1_767_225_600,
+    limits: { heartbeatMs: 25_000 },
+  };
+}
+
+function ticketResponse() {
+  return response({
+    ticket: "ticket-1",
+    kind: "client",
+    expiresAt: "2026-01-01T00:01:30Z",
+    path: "/v1/connect?ticket=ticket-1",
+    url: "ws://airport.test/v1/connect?ticket=ticket-1",
+  });
 }
 
 function response(body, status = 200) {
@@ -99,14 +140,7 @@ test("an HTTP request has a deadline that includes body reading", async () => {
 test("a WebSocket that never reaches welcome fails the ready promise", async () => {
   const client = new AirportClient({
     baseUrl: "http://airport.test",
-    fetch: async () =>
-      response({
-        ticket: "ticket-1",
-        kind: "client",
-        expiresAt: "2026-01-01T00:01:30Z",
-        path: "/v1/connect?ticket=ticket-1",
-        url: "ws://airport.test/v1/connect?ticket=ticket-1",
-      }),
+    fetch: async () => ticketResponse(),
     WebSocket: FakeWebSocket,
     connectTimeoutMs: 10,
   });
@@ -120,4 +154,80 @@ test("a WebSocket that never reaches welcome fails the ready promise", async () 
     (error) => /closed before it opened/.test(error.message),
   );
   assert.equal(errors[0]?.code, "connect_timeout");
+});
+
+function msgFrame(overrides = {}) {
+  return {
+    v: 1,
+    type: "msg",
+    deliveryId: "dlv_1",
+    msgId: "msg_inflight",
+    seq: 1,
+    from: { userId: "usr_1", deviceId: "dev_1", connectionId: "conn_2" },
+    event: "echo",
+    payload: "in flight",
+    contentType: "text",
+    createdAt: 1_767_225_600,
+    ...overrides,
+  };
+}
+
+async function openConnection() {
+  const before = FakeWebSocket.instances.length;
+  const client = new AirportClient({
+    baseUrl: "http://airport.test",
+    fetch: async () => ticketResponse(),
+    WebSocket: FakeWebSocket,
+  });
+  client.setTokens("access-1");
+  const connection = client.connect({ autoReconnect: false });
+  // The socket is created once the ticket request resolves.
+  let socket;
+  for (let attempt = 0; attempt < 100 && !socket; attempt += 1) {
+    socket = FakeWebSocket.instances[before];
+    if (!socket) await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.ok(socket, "the client never opened a socket");
+  socket.open();
+  socket.receive(welcomeFrame());
+  await connection.ready;
+  return { client, connection, socket };
+}
+
+test("a frame arriving after revoked does not throw and is not delivered", async () => {
+  const { connection, socket } = await openConnection();
+  const messages = [];
+  const errors = [];
+  connection.on("message", (message) => messages.push(message));
+  connection.on("error", (error) => errors.push(error));
+
+  socket.receive({ v: 1, type: "revoked", reason: "the device was revoked" });
+  assert.equal(connection.currentState, "closed");
+  assert.equal(errors.at(-1)?.code, "revoked");
+
+  // The socket had already buffered this frame when the session was torn down.
+  // Before the fix `ack()` threw out of the message listener, which Node
+  // rethrows as an uncaught exception and exits the process.
+  const sentBefore = socket.sent.length;
+  assert.doesNotThrow(() => socket.receive(msgFrame()));
+
+  assert.deepEqual(messages, []);
+  assert.equal(socket.sent.length, sentBefore);
+});
+
+test("an ack on a CLOSING socket is dropped instead of thrown", async () => {
+  const { connection, socket } = await openConnection();
+  const messages = [];
+  connection.on("message", (message) => messages.push(message));
+
+  // CLOSING, but the connection has not been closed yet: the frame still
+  // decodes and reaches the application, only the ack is undeliverable.
+  socket.readyState = 2;
+  assert.doesNotThrow(() => socket.receive(msgFrame({ msgId: "msg_closing" })));
+
+  assert.equal(messages.length, 1);
+  assert.equal(
+    socket.sent.some((frame) => frame.type === "ack"),
+    false,
+  );
 });
