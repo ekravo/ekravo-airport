@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use airport_protocol::{
     ReceiptStatus, RelayedMessage, ReplacedFrame, TargetKind, WelcomeFrame,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::header::ORIGIN;
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -17,12 +18,13 @@ use bytes::Bytes;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::auth::sha256_hex;
 use crate::error::ApiError;
 use crate::ratelimit::TokenBucket;
 use crate::registry::ConnHandle;
+use crate::routes::client_ip;
 use crate::state::AppState;
 use crate::store::{self, DeviceRow, InsertOutcome, MessageRow, NewMessage, StoreError, TicketRow};
 use crate::util::{new_id, now_secs};
@@ -40,10 +42,26 @@ pub struct ConnectQuery {
 /// long-lived secret in the URL would end up in proxy logs.
 pub async fn connect(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     Query(query): Query<ConnectQuery>,
 ) -> Result<Response, ApiError> {
+    // This is the only unauthenticated route that writes: `consume_ticket` is an
+    // `UPDATE` against SQLite's single writer, so without a bound one caller can
+    // queue unlimited writes simply by retrying. Keyed by IP, because there is
+    // no account yet; the budget is far above any legitimate reconnect rate and
+    // is spent before the ticket is looked at, so a failed attempt still counts.
+    let ip = client_ip(&headers, addr, state.config.trust_proxy);
+    if !state.http_limits.check(
+        &format!("connect:{ip}"),
+        state.config.connect_attempts_per_minute,
+    ) {
+        return Err(ApiError::too_many_requests(
+            "too many connection attempts; try again shortly",
+        ));
+    }
+
     // CORS does not apply to WebSocket upgrades. When an operator has listed
     // browser origins, enforce the same list here, before the ticket is spent.
     // Non-browser clients send no Origin and are unaffected.
@@ -133,6 +151,7 @@ async fn run_socket(
     let connection_id = new_id("conn");
     let device_id = ticket.device_id.clone();
     let device_name = device.as_ref().map(|device| device.name.clone());
+    let mut shutdown = state.shutdown_signal();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(state.config.max_queue_depth.clamp(16, 4096));
 
@@ -225,6 +244,10 @@ async fn run_socket(
     loop {
         tokio::select! {
             biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                tracing::info!(connection_id = %connection_id, "closing connection for shutdown");
+                break;
+            }
             _ = handle.shutdown.notified() => break,
             outgoing = rx.recv() => {
                 match outgoing {
@@ -290,6 +313,20 @@ async fn run_socket(
         let _ = sink.send(Message::Close(None)).await;
     })
     .await;
+}
+
+/// Resolve when the process begins shutting down.
+///
+/// A `watch` receiver also sees a signal that fired before this socket
+/// subscribed, which is why the flag is checked first: `changed` alone would
+/// wait forever for a value that will never change again.
+pub(crate) async fn wait_for_shutdown(signal: &mut watch::Receiver<bool>) {
+    if *signal.borrow_and_update() {
+        return;
+    }
+    // The sender lives in `AppState`, so it is only dropped while the process
+    // is going away; either way the socket should close.
+    let _ = signal.changed().await;
 }
 
 /// Unregisters a connection when the socket task ends, however it ends. Drop

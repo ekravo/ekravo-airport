@@ -37,6 +37,17 @@ pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<SqlitePo
     Ok(pool)
 }
 
+pub async fn checkpoint(pool: &SqlitePool) -> anyhow::Result<()> {
+    // Fold the write-ahead log back into the main file so a restart does not
+    // begin with a large `-wal` to recover. TRUNCATE also resets the log, and
+    // the pragma is a no-op for an in-memory database.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(pool)
+        .await
+        .context("could not checkpoint the Airport WAL")?;
+    Ok(())
+}
+
 fn create_parent_directory(url: &str) -> anyhow::Result<()> {
     let path = url
         .strip_prefix("sqlite://")
@@ -280,5 +291,44 @@ mod tests {
         .await
         .expect("indexes");
         assert_eq!(indexes.len(), 3, "missing indexes: {indexes:?}");
+    }
+
+    /// Shutdown checkpoints the WAL so the next start does not recover a large
+    /// log. A file database is required: an in-memory one has no WAL at all.
+    #[tokio::test]
+    async fn checkpoint_folds_the_wal_back_into_the_database() {
+        let dir = std::env::temp_dir().join(format!(
+            "airport-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("airport.db");
+        let url = format!("sqlite://{}", path.display());
+
+        let pool = connect(&url, 1).await.expect("database");
+        migrate(&pool).await.expect("schema");
+        sqlx::query("INSERT INTO users (id, email, password_hash, created_at) VALUES ('u1', 'a@b.c', 'x', 1)")
+            .execute(&pool)
+            .await
+            .expect("write");
+        assert!(
+            path.with_extension("db-wal").exists(),
+            "the write must have reached the write-ahead log"
+        );
+
+        checkpoint(&pool).await.expect("checkpoint");
+
+        // TRUNCATE leaves an empty log, so the write is only in the main file.
+        let wal = std::fs::metadata(path.with_extension("db-wal"))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        assert_eq!(wal, 0, "the WAL still holds {wal} bytes");
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1916,3 +1916,167 @@ async fn acks_reject_bad_sequences_and_report_unknown_rows() {
     .await;
     assert_eq!(read_type(&mut device, "error").await["code"], "not_found");
 }
+
+/// `SELECT 1` never opens the database file, so a truncated file, a corrupt
+/// database, or a missing schema all answered "ready" while every real request
+/// returned 500. The probe must read a real table.
+#[tokio::test]
+async fn readiness_fails_when_the_schema_is_missing() {
+    let config = Config::dev_defaults();
+    let pool = db::connect(&config.database_url, 1)
+        .await
+        .expect("database");
+    // Deliberately no `db::migrate`: the `users` table does not exist, which is
+    // the shape of a half-applied or truncated database.
+    let state = Arc::new(AppState::new(config, pool));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let app =
+        routes::build_router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let server = TestServer {
+        http: format!("http://{addr}"),
+        ws: format!("ws://{addr}"),
+        state,
+    };
+
+    let (status, body) = get(&server, "/readyz", None).await;
+    assert_eq!(
+        status, 503,
+        "a missing schema must drain the instance: {body}"
+    );
+    assert_eq!(body["error"]["code"], "unavailable");
+}
+
+#[tokio::test]
+async fn readiness_fails_when_the_database_is_unusable() {
+    let server = spawn().await;
+    let (status, body) = get(&server, "/readyz", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["checks"]["database"], "ok");
+
+    // Every pooled connection is gone, which is what a saturated or closed
+    // database looks like from the probe's point of view.
+    server.state.pool.close().await;
+    let (status, body) = get(&server, "/readyz", None).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "unavailable");
+}
+
+/// The body-limit layer sat outside CORS, so an oversized body got a 413 with no
+/// `Access-Control-Allow-Origin`: a browser SDK saw an opaque CORS failure
+/// instead of the `payload_too_large` envelope the server builds.
+#[tokio::test]
+async fn an_oversized_body_still_carries_cors_headers() {
+    let mut config = Config::dev_defaults();
+    config.max_payload_bytes = 1024;
+    config.max_frame_bytes = 1024;
+    config.trusted_origins = vec!["https://app.example.com".to_string()];
+    let server = spawn_with(config).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/auth/login", server.http))
+        .header("content-type", "application/json")
+        .header("origin", "https://app.example.com")
+        .body("x".repeat(8 * 1024))
+        .send()
+        .await
+        .expect("request");
+
+    assert_eq!(response.status().as_u16(), 413);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("https://app.example.com"),
+        "the 413 must be readable by a browser, not an opaque CORS failure"
+    );
+    let body: Value = response.json().await.expect("JSON error body");
+    assert_eq!(body["error"]["code"], "payload_too_large");
+}
+
+/// `/v1/connect` is the only unauthenticated route that writes (`consume_ticket`
+/// is an `UPDATE`), so it is rate limited per IP before the ticket is looked at.
+#[tokio::test]
+async fn connection_attempts_are_rate_limited_per_ip_before_the_ticket_is_spent() {
+    let mut config = Config::dev_defaults();
+    config.connect_attempts_per_minute = 3;
+    let server = spawn_with(config).await;
+    let (access, _) = register(&server, "connect-rate@example.com").await;
+    let client_ticket = ticket(&server, &access, "client").await;
+
+    // Attempts with tickets that cannot exist still spend the budget.
+    for attempt in 0..3 {
+        assert_eq!(
+            connect_status(&server, "airport_ticket_that_does_not_exist").await,
+            401,
+            "attempt {attempt} must reach the ticket lookup"
+        );
+    }
+
+    // The budget is exhausted: this is refused before `consume_ticket` runs.
+    assert_eq!(connect_status(&server, &client_ticket).await, 429);
+
+    // A rejected attempt must not have burned a single-use ticket.
+    let consumed: Option<i64> =
+        sqlx::query_scalar("SELECT consumed_at FROM tickets WHERE consumed_at IS NOT NULL")
+            .fetch_optional(&server.state.pool)
+            .await
+            .expect("query");
+    assert!(
+        consumed.is_none(),
+        "the rate limit ran after consume_ticket"
+    );
+}
+
+/// Shutdown used to wait for in-flight HTTP only: live sockets were dropped by
+/// the runtime with no close frame and no presence clear. The `watch` in
+/// `AppState` is what the socket loop selects on.
+#[tokio::test]
+async fn shutdown_sends_a_close_frame_and_clears_presence() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "shutdown@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Shutdown").await;
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+    assert!(server.state.registry.is_device_online(&device_id));
+
+    server.state.begin_shutdown();
+
+    // A close frame, not a TCP reset: the peer learns the server is going away.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), device.next())
+            .await
+            .expect("timed out waiting for the close frame")
+            .expect("the socket closed without a frame")
+            .expect("socket error");
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the server must send a close frame, got {message:?}"
+        );
+    }
+
+    // The guard runs after the loop, so presence clears shortly afterwards.
+    while server.state.registry.connection_count() > 0
+        || server.state.registry.is_device_online(&device_id)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the socket did not unregister: count={}",
+            server.state.registry.connection_count()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
