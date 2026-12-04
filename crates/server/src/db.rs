@@ -120,6 +120,10 @@ CREATE TABLE IF NOT EXISTS devices (
     revoked_at        INTEGER
 );
 CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
+-- Not unique on purpose: adding a UNIQUE index here would fail on databases
+-- that already hold two devices with the same 64-bit prefix. The credential
+-- lookup matches on the full hash as well, so a prefix collision cannot
+-- authenticate the wrong row.
 CREATE INDEX IF NOT EXISTS devices_credential ON devices(credential_prefix);
 
 CREATE TABLE IF NOT EXISTS pairing_codes (

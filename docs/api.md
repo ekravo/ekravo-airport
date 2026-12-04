@@ -223,7 +223,9 @@ Replaces the credential and disconnects the device so it must re-authenticate.
 - `409` an active grant already exists for this pair.
 - `429` too many grant requests from this account in the last minute.
 
-Patterns: `*`, an exact event, or a prefix ending in `*`.
+`allowedEvents` is required: omitting it (or sending `null`) is a `400`, so a
+client cannot create a full-access share by forgetting the field. Patterns: `*`,
+an exact event, or a prefix ending in `*`.
 
 ### `GET /grants`
 

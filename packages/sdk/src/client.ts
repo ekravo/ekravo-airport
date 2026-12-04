@@ -929,7 +929,7 @@ export class AirportClient {
     deviceId: string;
     granteeEmail: string;
     label?: string;
-    allowedEvents?: string[];
+    allowedEvents: string[];
   }): Promise<Grant> {
     return this.request("/api/v1/grants", {
       method: "POST",

@@ -18,7 +18,9 @@ pub struct CreateGrantRequest {
     pub device_id: String,
     pub grantee_email: String,
     pub label: Option<String>,
-    #[serde(default)]
+    // Required: a grant must state which events it exposes. It is an `Option`
+    // only so that omission can be rejected with a `400` instead of the
+    // generic `422` serde produces; `None` is never accepted.
     pub allowed_events: Option<Vec<String>>,
 }
 
@@ -105,9 +107,9 @@ pub async fn create(
         ));
     }
 
-    let allowed_events = request
-        .allowed_events
-        .unwrap_or_else(|| vec!["*".to_string()]);
+    let allowed_events = request.allowed_events.ok_or_else(|| {
+        ApiError::bad_request("allowedEvents is required and must list at least one pattern")
+    })?;
     if allowed_events.is_empty() || allowed_events.len() > 20 {
         return Err(ApiError::bad_request(
             "allowedEvents must contain between 1 and 20 patterns",

@@ -187,7 +187,11 @@ pub async fn pair(
             .map_err(|error| ApiError::bad_request(format!("public key is invalid: {error}")))?;
     }
 
-    let pairing = store::consume_pairing_code(&state.pool, &sha256_hex(request.code.trim()))
+    let code_hash = sha256_hex(request.code.trim());
+    // Resolve the code without spending it. Both rejections below must leave
+    // the single-use credential usable: a disabled account or a full device
+    // list is not the caller's fault and may be fixed before the code expires.
+    let pairing = store::pairing_code_by_hash(&state.pool, &code_hash)
         .await?
         .ok_or_else(|| {
             ApiError::bad_request("pairing code is invalid, already used, or expired")
@@ -205,6 +209,15 @@ pub async fn pair(
             state.config.max_devices_per_user
         )));
     }
+
+    // Spend the code only after every check that can reject the request. The
+    // conditional UPDATE still makes a concurrent exchange of the same code
+    // race safely: exactly one request wins.
+    let pairing = store::consume_pairing_code(&state.pool, &code_hash)
+        .await?
+        .ok_or_else(|| {
+            ApiError::bad_request("pairing code is invalid, already used, or expired")
+        })?;
 
     let device_id = new_id("dev");
     let credential = new_device_credential();
@@ -226,10 +239,16 @@ pub async fn pair(
     {
         Ok(store::CreateDeviceOutcome::Created) => {}
         Ok(store::CreateDeviceOutcome::LimitReached) => {
+            // A device may have been created concurrently after the check
+            // above. Put the code back so the caller can retry once a slot is
+            // free instead of losing the credential.
+            if let Some(consumed_at) = pairing.consumed_at {
+                store::release_pairing_code(&state.pool, &code_hash, consumed_at).await?;
+            }
             return Err(ApiError::forbidden(format!(
                 "this account already has {} paired devices",
                 state.config.max_devices_per_user
-            )))
+            )));
         }
         Err(error) if is_unique_violation(&error) => {
             return Err(ApiError::conflict("the device could not be registered"))

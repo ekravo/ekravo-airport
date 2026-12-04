@@ -124,7 +124,7 @@ impl FromRequestParts<Arc<AppState>> for Actor {
 
         let hash = sha256_hex(token);
         let prefix = secret_prefix(&hash);
-        let device = store::device_by_credential_prefix(&state.pool, &prefix)
+        let device = store::device_by_credential(&state.pool, &prefix, &hash)
             .await?
             .ok_or_else(|| ApiError::unauthorized("device credential is invalid"))?;
 

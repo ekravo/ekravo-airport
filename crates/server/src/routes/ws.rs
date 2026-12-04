@@ -209,6 +209,14 @@ async fn run_socket(
     );
 
     let mut bucket = TokenBucket::new(state.config.messages_per_second, state.config.message_burst);
+    // Acks are cheap to produce but each one is a write, so they get a more
+    // generous budget of their own instead of a free pass. Without this a
+    // device flooding acks holds SQLite's single writer and stalls
+    // `insert_message` for every other connection.
+    let mut ack_bucket = TokenBucket::new(
+        state.config.messages_per_second.saturating_mul(4),
+        state.config.message_burst.saturating_mul(4),
+    );
     let mut heartbeat =
         tokio::time::interval(Duration::from_secs(state.config.heartbeat_interval_secs));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -232,7 +240,7 @@ async fn run_socket(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         handle.touch();
-                        if handle_text(&state, &handle, &mut bucket, &mut high_water, text.as_str()).await == Flow::Halt {
+                        if handle_text(&state, &handle, &mut bucket, &mut ack_bucket, &mut high_water, text.as_str()).await == Flow::Halt {
                             break;
                         }
                     }
@@ -335,6 +343,7 @@ async fn handle_text(
     state: &Arc<AppState>,
     handle: &Arc<ConnHandle>,
     bucket: &mut TokenBucket,
+    ack_bucket: &mut TokenBucket,
     high_water: &mut i64,
     text: &str,
 ) -> Flow {
@@ -365,10 +374,22 @@ async fn handle_text(
         }
     };
 
-    // Pings, hellos, and messages are charged against the bucket. Acks are
-    // exempt: they release stored mail, and dropping one would stall a mailbox
-    // that is draining faster than the bucket refills.
-    if !matches!(&frame, ClientFrame::Ack(_)) && !bucket.try_acquire() {
+    // Pings, hellos, and messages are charged against the main bucket. Acks
+    // have their own, more generous bucket: exempting them entirely let one
+    // socket turn every frame into a write and stall the relay. An over-budget
+    // ack is rejected with `slow_down` (not `rate_limited`) so the peer knows
+    // the frame was not processed; the message is replayed after reconnect.
+    if matches!(&frame, ClientFrame::Ack(_)) {
+        if !ack_bucket.try_acquire() {
+            send_error(
+                handle,
+                ErrorCode::SlowDown,
+                "ack rate exceeded; slow down",
+                None,
+            );
+            return Flow::Continue;
+        }
+    } else if !bucket.try_acquire() {
         send_error(
             handle,
             ErrorCode::RateLimited,
