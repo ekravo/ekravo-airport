@@ -53,7 +53,7 @@ Pure types with no I/O:
 - Validation: ids, event names, payload ceilings, encryption header shape.
 - `ErrorCode`, the stable set of machine-readable failures.
 
-See [Protocol → server → peer frames](protocol.md#server--peer-frames) for the
+See [Protocol → server to peer frames](protocol.md#server-to-peer-frames) for the
 field-level definition. The outbound `type` string is `grant.revoked`, with a dot;
 the others that carry no argument are single words (`welcome`, `delivered`, …).
 
