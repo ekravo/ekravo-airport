@@ -123,6 +123,7 @@ async fn issue_session(state: &Arc<AppState>, user: &UserRow) -> Result<AuthResp
     let (access_token, expires_in) = issue_access_token(
         &state.config.jwt_secret,
         &user.id,
+        user.token_epoch,
         state.config.access_token_ttl_secs,
     )?;
     let refresh_token = new_secret(32);
@@ -334,6 +335,7 @@ pub async fn refresh(
     let (access_token, expires_in) = issue_access_token(
         &state.config.jwt_secret,
         &user.id,
+        user.token_epoch,
         state.config.access_token_ttl_secs,
     )?;
 
@@ -362,12 +364,14 @@ pub async fn logout(
     }
     // Logout is idempotent and does not reveal whether the token existed. A
     // value longer than any real token cannot match, so avoid hashing an
-    // attacker-sized string.
+    // attacker-sized string. Revoking the refresh row alone would leave the
+    // access token usable until it expires; `revoke_session` also bumps the
+    // account's token epoch, which retires every access token issued so far.
     if request.refresh_token.len() > 512 {
         return Ok(StatusCode::NO_CONTENT);
     }
     let hash = sha256_hex(&request.refresh_token);
-    store::revoke_refresh_token(&state.pool, &hash).await?;
+    store::revoke_session(&state.pool, &hash).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

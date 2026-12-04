@@ -25,7 +25,7 @@ responses are RFC 3339 UTC strings; internal storage uses Unix seconds.
 | POST | `/auth/register` | none | Create an account |
 | POST | `/auth/login` | none | Sign in |
 | POST | `/auth/refresh` | none | Rotate a refresh token |
-| POST | `/auth/logout` | none | Revoke a refresh token |
+| POST | `/auth/logout` | none | Revoke a refresh token and every access token for the account |
 | GET | `/me` | user | Current account and device count |
 | POST | `/devices/pairing` | user | Create a one-time pairing code |
 | POST | `/devices/pair` | code | Exchange a code for a device credential |
@@ -108,7 +108,11 @@ Reusing an already-rotated token revokes the whole family and returns `401`.
 { "refreshToken": "…" }
 ```
 
-`204`, idempotent.
+`204`, idempotent. Revokes the refresh token **and** invalidates every access
+token already issued to the account: the user's `token_epoch` is incremented and
+access tokens carry the epoch they were minted with, so an outstanding token
+stops working immediately instead of at its expiry. Sign in again to get a token
+with the new epoch. Other accounts are unaffected.
 
 ### `GET /me`
 

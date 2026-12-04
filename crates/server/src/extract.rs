@@ -68,6 +68,12 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             .await?
             .filter(|user| user.disabled == 0)
             .ok_or_else(|| ApiError::unauthorized("account is not active"))?;
+        // The row is already loaded, so the epoch check costs nothing. `logout`
+        // bumps the column, which retires every access token issued before it
+        // instead of leaving them valid until they expire.
+        if claims.epoch != user.token_epoch {
+            return Err(ApiError::unauthorized("access token is invalid or expired"));
+        }
         Ok(AuthUser { user_id: user.id })
     }
 }

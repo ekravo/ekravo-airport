@@ -24,9 +24,10 @@ command on a device.
 | Credential theft from a URL or proxy log | WebSockets use single-use 90 s tickets; device credentials stay in headers |
 | Password database leak | Argon2id with per-password salt |
 | Stolen refresh token replayed | Refresh tokens rotate; reuse revokes the whole family |
+| Access token still live after sign-out | `logout` increments `users.token_epoch`; every token carries the epoch and is rejected once it moves |
 | Cross-account device access | Owner check, then an explicit, revocable, event-scoped grant |
 | Identity spoofing in a frame | Sender identity and connection id are injected by the server |
-| Replay of a message | `(sender, msgId)` uniqueness; tickets and pairing codes are single-use |
+| Replay of a message | `(target device, sender, msgId)` uniqueness; tickets and pairing codes are single-use |
 | Resource exhaustion | Frame/payload ceilings, bounded socket queues, mailbox caps, token buckets, per-IP windows |
 | Payload inspection by the relay | Optional E2EE; the server only sees ciphertext and public metadata |
 | Silent logging of content | No payload, token, password, or email is logged; ids and sizes only |
