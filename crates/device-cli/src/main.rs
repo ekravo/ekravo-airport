@@ -568,10 +568,8 @@ async fn session(
 
     // Prefer the absolute URL the server built from AIRPORT_PUBLIC_URL; it may
     // differ from the HTTP base when a reverse proxy terminates TLS.
-    let url = ticket
-        .url
-        .clone()
-        .unwrap_or_else(|| format!("{ws_base}{}", ticket.path));
+    let url = dial_url(&ticket, &ws_base)
+        .map_err(|error| SessionError::from_cause(FailureCause::Config, error))?;
     let connector = tls::websocket_connector(ca_cert).map_err(|error| {
         SessionError::fatal(error.context("could not prepare TLS for the WebSocket"))
     })?;
@@ -648,6 +646,53 @@ async fn fetch_ticket(
                 .context(format!("{server} did not answer with an Airport ticket")),
         )
     })
+}
+
+/// The ticket URL decides where the session's frames go. Only `wss://` is
+/// acceptable for a remote host; `ws://` is tolerated for a loopback host so a
+/// local development instance keeps working. Anything else is a configuration
+/// error the server can repeat forever, so retrying cannot fix it.
+fn validate_ticket_url(url: &str) -> Result<()> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        bail!("the server advertised the ticket URL `{url}` with no scheme; use wss://host[:port]");
+    };
+    // Schemes are case-insensitive (RFC 3986 §3.1) and `url::Url`, which the
+    // WebSocket handshake parses with, lowercases them, so `WSS://host` dials
+    // fine and must not be refused here.
+    match scheme.to_ascii_lowercase().as_str() {
+        "wss" => Ok(()),
+        "ws" => {
+            if crate::config::loopback_host(rest) {
+                Ok(())
+            } else {
+                bail!(
+                    "the server advertised the ticket URL `{url}`, which uses ws:// for a host that \
+                     is not loopback, so the device credential and every message would cross the \
+                     network in cleartext; the server must publish an https:// URL"
+                )
+            }
+        }
+        _ => bail!(
+            "the server advertised the ticket URL `{url}` with the unsupported scheme `{scheme}`; \
+             use wss://"
+        ),
+    }
+}
+
+/// Resolve the URL a session dials and refuse it when the transport is not
+/// secure. `session()` must go through this function: the check is only
+/// meaningful on the exact URL handed to `connect_async_tls_with_config`, and
+/// it must run after the `ticket.url` fallback so both branches are covered.
+fn dial_url(ticket: &TicketResponse, ws_base: &str) -> Result<String> {
+    let url = ticket
+        .url
+        .clone()
+        .unwrap_or_else(|| format!("{ws_base}{}", ticket.path));
+    // `config.rs::validate_server` only covers the URL the user configured. An
+    // absolute `ticket.url` is built by the server, so it can pair an `https`
+    // device with `ws://` and downgrade every message in the session.
+    validate_ticket_url(&url)?;
+    Ok(url)
 }
 
 /// Read frames until the session ends. Every ending is reported to the caller,
@@ -1173,5 +1218,124 @@ mod tests {
 
         assert_eq!(bytes, br#"{"text":"hi"}"#);
         assert_eq!(kind, ContentType::Json);
+    }
+
+    /// A server-advertised absolute URL bypasses `config.rs::validate_server`,
+    /// so the scheme is re-checked here before anything is dialled.
+    #[test]
+    fn a_wss_ticket_url_is_accepted() {
+        for url in [
+            "wss://airport.example.com/v1/ws",
+            "wss://airport.example.com:8443/v1/ws?ticket=abc",
+            "wss://127.0.0.1:8787/v1/ws",
+            // Schemes are case-insensitive, and `url::Url` lowercases them, so
+            // an upper-case `WSS://` used to dial fine and must keep working.
+            "WSS://airport.example.com/v1/ws",
+            "WsS://airport.example.com/v1/ws",
+        ] {
+            assert!(validate_ticket_url(url).is_ok(), "{url} must be accepted");
+        }
+    }
+
+    #[test]
+    fn a_loopback_ws_ticket_url_is_accepted() {
+        for url in [
+            "ws://127.0.0.1:8787/v1/ws",
+            "ws://localhost:8787/v1/ws",
+            "ws://LOCALHOST/v1/ws",
+            "ws://[::1]:8787/v1/ws",
+        ] {
+            assert!(validate_ticket_url(url).is_ok(), "{url} must be accepted");
+        }
+    }
+
+    /// The finding: an `https`-paired device could be pointed at `ws://` by the
+    /// server, which would carry the credential and every frame in cleartext.
+    #[test]
+    fn a_public_ws_ticket_url_is_a_fatal_config_error() {
+        for url in [
+            "ws://airport.example.com/v1/ws",
+            "ws://203.0.113.7:8787/v1/ws",
+            "ws://192.168.1.10:8787/v1/ws",
+            // Case does not change the verdict: `WS://` is still cleartext.
+            "WS://airport.example.com/v1/ws",
+        ] {
+            assert!(
+                validate_ticket_url(url).is_err(),
+                "{url} must be refused: a non-loopback ws:// is cleartext"
+            );
+        }
+
+        let error = SessionError::from_cause(
+            FailureCause::Config,
+            validate_ticket_url("ws://airport.example.com/v1/ws").expect_err("refused"),
+        );
+        assert!(
+            matches!(error, SessionError::Fatal(_)),
+            "a downgraded ticket URL must stop the tunnel, not retry"
+        );
+    }
+
+    #[test]
+    fn a_non_websocket_ticket_url_is_a_fatal_config_error() {
+        for url in [
+            "file:///etc/passwd",
+            "https://airport.example.com/v1/ws",
+            "http://airport.example.com/v1/ws",
+            "airport.example.com/v1/ws",
+        ] {
+            let result = validate_ticket_url(url);
+            assert!(result.is_err(), "{url} must be refused");
+            let error =
+                SessionError::from_cause(FailureCause::Config, result.expect_err("refused"));
+            assert!(
+                matches!(error, SessionError::Fatal(_)),
+                "{url} must be a fatal configuration error"
+            );
+        }
+    }
+
+    /// `session()` dials exactly what `dial_url` returns, so exercising this
+    /// function is what proves the validator is wired into the `ticket.url`
+    /// branch rather than only into the `path` fallback.
+    #[test]
+    fn a_plaintext_ticket_url_is_refused_before_it_is_dialled() {
+        let ticket = TicketResponse {
+            path: "/v1/ws".to_string(),
+            url: Some("ws://airport.example.com/v1/ws".to_string()),
+        };
+
+        let error = dial_url(&ticket, "wss://airport.example.com").expect_err("refused");
+        let error = SessionError::from_cause(FailureCause::Config, error);
+        assert!(
+            matches!(error, SessionError::Fatal(_)),
+            "a downgraded ticket URL must stop the tunnel, not retry"
+        );
+    }
+
+    #[test]
+    fn a_ticket_without_a_url_falls_back_to_the_configured_base() {
+        let ticket = TicketResponse {
+            path: "/v1/ws".to_string(),
+            url: None,
+        };
+
+        assert_eq!(
+            dial_url(&ticket, "wss://airport.example.com").expect("secure"),
+            "wss://airport.example.com/v1/ws"
+        );
+    }
+
+    #[test]
+    fn a_secure_ticket_url_is_dialled_verbatim() {
+        let ticket = TicketResponse {
+            path: "/v1/ws".to_string(),
+            url: Some("wss://proxy.example.com/v1/ws?ticket=abc".to_string()),
+        };
+
+        assert_eq!(
+            dial_url(&ticket, "wss://airport.example.com").expect("secure"),
+            "wss://proxy.example.com/v1/ws?ticket=abc"
+        );
     }
 }

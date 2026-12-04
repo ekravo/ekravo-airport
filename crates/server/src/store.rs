@@ -764,16 +764,22 @@ pub async fn revoke_grant(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Err
             .bind(id)
             .execute(&mut *tx)
             .await?;
-    sqlx::query(
-        "DELETE FROM messages
-         WHERE acked_at IS NULL
-           AND target_device_id = (SELECT device_id FROM grants WHERE id = ?)
-           AND sender_user_id = (SELECT grantee_user_id FROM grants WHERE id = ?)",
-    )
-    .bind(id)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
+    // Only a revoke that actually flipped the row may drop mail. The delete is
+    // scoped by `(device_id, grantee_user_id)`, not by grant id, so running it
+    // on an already-revoked grant would also wipe mail queued under a *newer*
+    // grant for the same pair.
+    if result.rows_affected() > 0 {
+        sqlx::query(
+            "DELETE FROM messages
+             WHERE acked_at IS NULL
+               AND target_device_id = (SELECT device_id FROM grants WHERE id = ?)
+               AND sender_user_id = (SELECT grantee_user_id FROM grants WHERE id = ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
