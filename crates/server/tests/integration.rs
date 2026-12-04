@@ -838,10 +838,18 @@ async fn hello_with_a_different_public_key_is_rejected() {
     .await
     .expect("timed out waiting for the connection to close");
     assert!(closed, "the socket must close after a key mismatch");
-    assert!(
-        server.state.registry.device(&device_id).is_none(),
-        "the rejected socket must not stay registered"
-    );
+
+    // The peer observes `Close` before `run_socket` returns and
+    // `UnregisterOnDrop` removes the registry entry, so poll instead of
+    // asserting once: a single check races the cleanup on a loaded machine.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.state.registry.device(&device_id).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rejected socket must not stay registered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

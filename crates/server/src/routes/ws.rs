@@ -450,6 +450,13 @@ async fn handle_text(
             // `hello` naming their own key and receive the device's replies.
             // A missing key counts as a mismatch too: silently clearing the
             // registered key would downgrade every reply to plaintext.
+            //
+            // Operational consequence: the key is pinned for the life of the
+            // device row, and nothing in the API rotates it. A device whose
+            // local identity no longer matches must re-pair, which mints a new
+            // deviceId and therefore requires re-granting access to it; the
+            // old id's grants and queued mail stay orphaned. See
+            // docs/security.md ("Key changes").
             if let Some(registered) = handle.registered_public_key() {
                 if hello.public_key.as_deref() != Some(registered.as_str()) {
                     tracing::warn!(

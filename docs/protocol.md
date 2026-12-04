@@ -50,7 +50,7 @@ permissive HTTP attempt budget.
 
 | Type | Direction | Required fields | Optional fields | Effect | Failure |
 | --- | --- | --- | --- | --- | --- |
-| `hello` | client → server | `v`, `type` | `clientVersion` (≤64 chars), `platform` (≤64), `publicKey` (base64 of 32 X25519 bytes) | Advertises the sender's long-term key; no reply | `invalid_frame` |
+| `hello` | client → server | `v`, `type` | `clientVersion` (≤64 chars), `platform` (≤64), `publicKey` (base64 of 32 X25519 bytes) | Advertises the sender's long-term key; no reply | `invalid_frame` (non-fatal), `forbidden` (the key does not match the registered key; the connection is closed) |
 | `msg` | client → server | `v`, `type`, `msgId`, `to`, `event`, `payload` | `contentType`, `enc`, `replyTo`, `ttlMs` | Server `ack` receipt (`queued`, `delivered`, or `duplicate`) | `invalid_frame`, `payload_too_large`, `forbidden`, `recipient_unavailable`, `mailbox_full`, `internal` |
 | `ack` | client → server | `v`, `type`, `msgId` | `seq` (integer ≥ 1) | `delivered` to the sender for stored mail; releases the next replayed row | `invalid_frame`, `not_found`, `slow_down` |
 | `ping` | client → server | `v`, `type` | — | `pong` | `rate_limited` |
@@ -128,14 +128,17 @@ peer's long-term X25519 public key so the other side can encrypt replies.
 | `platform` | no | At most 64 characters |
 | `publicKey` | no | Standard base64 of exactly 32 non-zero X25519 bytes |
 
-Devices also register a key at pairing. The server loads that key when the socket
-opens and the `hello` field replaces it — including with `null`. Known
-asymmetry: sending `hello` without `publicKey` therefore *clears* the registered
-key for the rest of that socket's life, so `from.publicKey` disappears from that
-device's messages. Send `publicKey` only when you mean to replace the registered
-key, and always send it if the device has one.
+Devices also register a key at pairing, and the server pins that key when the
+socket opens. A device that registered a key may only repeat that exact key in
+`hello`. A different key, or a `hello` without `publicKey`, is rejected with
+`forbidden` and the connection is closed; the registered key cannot be replaced
+or cleared over the socket. A device with no registered key (paired before keys
+were recorded) may set one, which then lasts for the life of that socket.
 
-Failure: `invalid_frame`, non-fatal.
+Failures: `invalid_frame`, non-fatal. `forbidden` when `publicKey` differs from
+the registered key or is omitted for a device that has one — fatal, the server
+closes the connection. See [security.md](security.md#key-changes) for how to
+recover a device whose key no longer matches.
 
 ### `msg`
 
@@ -430,7 +433,7 @@ the server rather than delivered after the share is gone.
 | Owner client | own device | allowed |
 | Other account | device | active grant, and the event must match an allowed pattern |
 | Any client | connection | same account |
-| Device | connection | its own account, or a user who has granted this device access |
+| Device | connection | its own account, or a user who has granted this device access, and the event must match an allowed pattern |
 | Client | user | only its own user id |
 | Device | user | only its own user id |
 | Any | itself | allowed (useful for tests) |
