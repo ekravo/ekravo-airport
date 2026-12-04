@@ -173,10 +173,7 @@ fn status() -> Result<()> {
     println!("config:      {}", path.display());
     println!("server:      {}", config.server);
     println!("device:      {} ({})", config.device_name, config.device_id);
-    println!(
-        "public key:  {}…",
-        &config.public_key[..config.public_key.len().min(12)]
-    );
+    println!("public key:  {}…", public_key_preview(&config.public_key));
     println!("credential:  stored");
     Ok(())
 }
@@ -502,4 +499,41 @@ fn new_msg_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
     format!("msg_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// The first 12 *characters* of the public key, for display. Slicing by byte
+/// offset would panic on a multi-byte character at the boundary, and the config
+/// file is hand-editable (or corruptible), so a bad key must not crash `status`.
+fn public_key_preview(public_key: &str) -> String {
+    public_key.chars().take(12).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_multi_byte_public_key_formats_without_panicking() {
+        let config = DeviceConfig {
+            server: "https://airport.example.com".into(),
+            device_id: "dev_1".into(),
+            device_name: "Laptop".into(),
+            credential: "airport_dev_credential_secret".into(),
+            private_key: "cHJpdmF0ZS1rZXktbWF0ZXJpYWw=".into(),
+            // The 12th character is two bytes wide: a byte slice at offset 12
+            // would split it and panic.
+            public_key: "AAAAAAAAAAAé".into(),
+        };
+
+        let rendered = format!("public key:  {}…", public_key_preview(&config.public_key));
+
+        assert_eq!(rendered, "public key:  AAAAAAAAAAAé…");
+    }
+
+    #[test]
+    fn a_short_public_key_is_previewed_whole() {
+        assert_eq!(public_key_preview("cHVibGlj"), "cHVibGlj");
+        assert_eq!(public_key_preview(""), "");
+        assert_eq!(public_key_preview("0123456789abcdef"), "0123456789ab");
+    }
 }
