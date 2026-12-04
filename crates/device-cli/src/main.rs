@@ -200,6 +200,7 @@ enum SessionEnd {
     Closed,
     Revoked,
     Replaced,
+    Shutdown,
 }
 
 async fn send_text(socket: &mut Socket, text: String) -> Result<()> {
@@ -219,9 +220,23 @@ async fn run(server_override: Option<String>, ca_cert: Option<PathBuf>) -> Resul
     println!("Connecting to {server} as {}…", config.device_name);
     let mut backoff = Duration::from_secs(1);
 
+    // One Ctrl-C listener for the whole command, including the first dial and
+    // the reconnect backoff. A listener created inside `session()` would leave
+    // the process unkillable while it sleeps between attempts.
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+
     loop {
         let started = Instant::now();
-        match session(&server, &config, &keys, ca_cert).await {
+        let ended = tokio::select! {
+            result = session(&server, &config, &keys, ca_cert) => result,
+            _ = &mut shutdown => Ok(SessionEnd::Shutdown),
+        };
+        match ended {
+            Ok(SessionEnd::Shutdown) => {
+                println!("\nStopping.");
+                return Ok(());
+            }
             Ok(SessionEnd::Revoked) => {
                 println!("This device was revoked. Pair it again to reconnect.");
                 return Ok(());
@@ -239,7 +254,13 @@ async fn run(server_override: Option<String>, ca_cert: Option<PathBuf>) -> Resul
             backoff = Duration::from_secs(1);
         }
         println!("Reconnecting in {}s…", backoff.as_secs().max(1));
-        tokio::time::sleep(backoff).await;
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = &mut shutdown => {
+                println!("\nStopping.");
+                return Ok(());
+            }
+        }
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
@@ -304,10 +325,6 @@ async fn session(
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\nStopping.");
-                return Ok(SessionEnd::Closed);
-            }
             _ = heartbeat.tick() => {
                 if last_received.elapsed() > SILENCE_TIMEOUT {
                     anyhow::bail!(

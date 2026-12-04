@@ -808,6 +808,29 @@ pub async fn pending_messages(
     .await
 }
 
+/// Like [`pending_messages`], but only rows newer than the caller's high-water
+/// mark. The acknowledgement path uses this so it never re-sends a row that is
+/// already in flight on the same socket.
+pub async fn pending_messages_after(
+    pool: &SqlitePool,
+    device_id: &str,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<MessageRow>, sqlx::Error> {
+    sqlx::query_as::<_, MessageRow>(
+        "SELECT * FROM messages
+         WHERE target_device_id = ? AND acked_at IS NULL AND seq > ?
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY seq LIMIT ?",
+    )
+    .bind(device_id)
+    .bind(after_seq)
+    .bind(now_secs())
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// Acknowledge the exact mailbox entry the device was given. `seq` is unique
 /// per target device, so two senders may reuse the same `msgId` without one
 /// acknowledgement clearing the other's message.

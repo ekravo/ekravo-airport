@@ -157,6 +157,15 @@ async fn run_socket(
         old.shutdown.notify_one();
     }
 
+    // Cleanup must happen on every exit path, including a panic in the frame
+    // handler. The guard owns unregistration and the presence bookkeeping.
+    let _unregister = UnregisterOnDrop {
+        state: Arc::clone(&state),
+        connection_id: connection_id.clone(),
+        user_id: ticket.user_id.clone(),
+        device_id: device_id.clone(),
+    };
+
     let welcome = WelcomeFrame::new(
         connection_id.clone(),
         ticket.user_id.clone(),
@@ -173,21 +182,22 @@ async fn run_socket(
     match encode_frame(&welcome) {
         Ok(text) => {
             if tx.try_send(text).is_err() {
-                state.registry.unregister(&connection_id);
                 return;
             }
         }
         Err(error) => {
             tracing::error!(error = %error, "welcome frame could not be encoded");
-            state.registry.unregister(&connection_id);
             return;
         }
     }
 
+    let mut high_water = 0i64;
     if let Some(device_id) = &device_id {
         let _ = store::touch_device(&state.pool, device_id).await;
         broadcast_presence(&state, &ticket.user_id, device_id, PresenceStatus::Online);
-        replay_mailbox(&state, device_id, &tx, state.config.replay_batch).await;
+        // The initial replay legitimately starts at zero: it re-sends every
+        // unacknowledged row, including rows delivered on a previous socket.
+        high_water = replay_mailbox(&state, device_id, &tx, None, state.config.replay_batch).await;
     }
 
     tracing::info!(
@@ -222,7 +232,7 @@ async fn run_socket(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         handle.touch();
-                        if handle_text(&state, &handle, &mut bucket, text.as_str()).await == Flow::Halt {
+                        if handle_text(&state, &handle, &mut bucket, &mut high_water, text.as_str()).await == Flow::Halt {
                             break;
                         }
                     }
@@ -272,21 +282,47 @@ async fn run_socket(
         let _ = sink.send(Message::Close(None)).await;
     })
     .await;
+}
 
-    state.registry.unregister(&connection_id);
-    if let Some(device_id) = &device_id {
-        // If a newer socket replaced this one, the device is still online.
-        if state.registry.device(device_id).is_none() {
-            let _ = store::touch_device(&state.pool, device_id).await;
-            broadcast_presence(&state, &ticket.user_id, device_id, PresenceStatus::Offline);
+/// Unregisters a connection when the socket task ends, however it ends. Drop
+/// cannot await, so the presence update is spawned. A connection that was
+/// already replaced by a newer socket for the same device leaves the device
+/// index pointing at the replacement and therefore does not broadcast offline.
+struct UnregisterOnDrop {
+    state: Arc<AppState>,
+    connection_id: String,
+    user_id: String,
+    device_id: Option<String>,
+}
+
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        self.state.registry.unregister(&self.connection_id);
+        tracing::info!(connection_id = %self.connection_id, "connection closed");
+
+        let Some(device_id) = self.device_id.clone() else {
+            return;
+        };
+        // `unregister` only removes the device index when it still points at
+        // this connection. If a newer socket replaced this one, the device is
+        // still online and must not be marked offline.
+        if self.state.registry.device(&device_id).is_some() {
+            return;
         }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let user_id = self.user_id.clone();
+        runtime.spawn(async move {
+            let _ = store::touch_device(&state.pool, &device_id).await;
+            // Re-check after the await: a reconnect may have registered while
+            // the touch was in flight.
+            if state.registry.device(&device_id).is_none() {
+                broadcast_presence(&state, &user_id, &device_id, PresenceStatus::Offline);
+            }
+        });
     }
-    tracing::info!(
-        connection_id = %connection_id,
-        user_id = %ticket.user_id,
-        device_id = ?device_id,
-        "connection closed"
-    );
 }
 
 #[derive(PartialEq, Eq)]
@@ -299,6 +335,7 @@ async fn handle_text(
     state: &Arc<AppState>,
     handle: &Arc<ConnHandle>,
     bucket: &mut TokenBucket,
+    high_water: &mut i64,
     text: &str,
 ) -> Flow {
     let frame = match decode_client_frame(text, state.config.max_payload_bytes) {
@@ -351,7 +388,7 @@ async fn handle_text(
             Flow::Continue
         }
         ClientFrame::Ack(ack) => {
-            handle_ack(state, handle, ack).await;
+            handle_ack(state, handle, ack, high_water).await;
             Flow::Continue
         }
         ClientFrame::Message(message) => {
@@ -375,7 +412,12 @@ async fn handle_text(
 
 /// A device confirms receipt. The sender (if still connected) learns the message
 /// is no longer pending.
-async fn handle_ack(state: &Arc<AppState>, handle: &Arc<ConnHandle>, ack: AckFrame) {
+async fn handle_ack(
+    state: &Arc<AppState>,
+    handle: &Arc<ConnHandle>,
+    ack: AckFrame,
+    high_water: &mut i64,
+) {
     if handle.kind != ConnectionKind::Device {
         return;
     }
@@ -406,9 +448,13 @@ async fn handle_ack(state: &Arc<AppState>, handle: &Arc<ConnHandle>, ack: AckFra
 
     // A mailbox larger than the initial replay batch drains one message per
     // acknowledgement. Without this, the remainder would wait for a reconnect
-    // that may never come. Only a real ack (not a duplicate) advances it.
+    // that may never come. Only a real ack (not a duplicate) advances it, and
+    // only rows after this socket's high-water mark are sent: the oldest
+    // unacknowledged row is usually already in flight. `ack.seq` is deliberately
+    // not folded into the mark, because a live message can arrive out of order
+    // and advancing past a gap would skip the earlier row permanently.
     if released {
-        replay_mailbox(state, device_id, &handle.tx, 1).await;
+        *high_water = replay_mailbox(state, device_id, &handle.tx, Some(*high_water), 1).await;
     }
 }
 
@@ -784,17 +830,27 @@ fn relayed_from_row(row: &MessageRow, sender_device_name: Option<&str>) -> Optio
     ))
 }
 
+/// Replays undelivered mailbox rows and returns the highest `seq` considered
+/// for this socket. `None` means the initial replay, which starts at zero and
+/// includes rows already delivered on a previous socket; `Some(seq)` resumes
+/// strictly after the high-water mark of this socket.
 async fn replay_mailbox(
     state: &Arc<AppState>,
     device_id: &str,
     tx: &mpsc::Sender<String>,
+    after_seq: Option<i64>,
     limit: i64,
-) {
-    let rows = match store::pending_messages(&state.pool, device_id, limit).await {
+) -> i64 {
+    let mut high_water = after_seq.unwrap_or(0);
+    let rows = match after_seq {
+        Some(after) => store::pending_messages_after(&state.pool, device_id, after, limit).await,
+        None => store::pending_messages(&state.pool, device_id, limit).await,
+    };
+    let rows = match rows {
         Ok(rows) => rows,
         Err(error) => {
             tracing::error!(error = %error, "could not read the device mailbox");
-            return;
+            return high_water;
         }
     };
     if !rows.is_empty() {
@@ -803,20 +859,27 @@ async fn replay_mailbox(
     for row in rows {
         let Some(frame) = relayed_from_row(&row, None) else {
             tracing::error!(message_id = %row.id, "stored message has an unreadable encryption header");
+            high_water = high_water.max(row.seq);
             continue;
         };
         let Ok(text) = encode_frame(&frame) else {
+            high_water = high_water.max(row.seq);
             continue;
         };
         if text.len() > state.config.max_frame_bytes {
             tracing::error!(message_id = %row.id, "stored message exceeds the configured frame limit");
+            high_water = high_water.max(row.seq);
             continue;
         }
         if tx.try_send(text).is_err() {
+            // Not queued, so leave the mark before this row; a later ack may
+            // retry it once the writer queue has drained.
             break;
         }
+        high_water = high_water.max(row.seq);
         let _ = store::mark_delivered(&state.pool, &row.id).await;
     }
+    high_water
 }
 
 fn broadcast_presence(
@@ -844,4 +907,84 @@ fn send_error(
     msg_id: Option<String>,
 ) {
     send_frame(handle, &ErrorFrame::new(code, message, msg_id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+
+    async fn test_state() -> Arc<AppState> {
+        let config = crate::config::Config::dev_defaults();
+        let pool = db::connect(&config.database_url, 1)
+            .await
+            .expect("database");
+        db::migrate(&pool).await.expect("schema");
+        Arc::new(AppState::new(config, pool))
+    }
+
+    fn handle(
+        connection_id: &str,
+        device_id: Option<&str>,
+    ) -> (Arc<ConnHandle>, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel(4);
+        let handle = Arc::new(ConnHandle::new(
+            connection_id.to_string(),
+            if device_id.is_some() {
+                ConnectionKind::Device
+            } else {
+                ConnectionKind::Client
+            },
+            "user_test".to_string(),
+            device_id.map(str::to_string),
+            None,
+            tx,
+        ));
+        (handle, rx)
+    }
+
+    #[tokio::test]
+    async fn guard_unregisters_when_the_socket_task_panics() {
+        let state = test_state().await;
+        let (handle, _rx) = handle("conn_panic", None);
+        state.registry.register(handle);
+
+        let guard = UnregisterOnDrop {
+            state: Arc::clone(&state),
+            connection_id: "conn_panic".to_string(),
+            user_id: "user_test".to_string(),
+            device_id: None,
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("injected panic in the socket task");
+        }));
+
+        assert!(outcome.is_err(), "the injected panic must unwind");
+        assert_eq!(state.registry.connection_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn guard_does_not_take_a_replaced_device_offline() {
+        let state = test_state().await;
+        let (old, _old_rx) = handle("conn_old", Some("dev_1"));
+        let (new, _new_rx) = handle("conn_new", Some("dev_1"));
+        state.registry.register(old);
+        assert!(state.registry.register(new).is_some());
+
+        let guard = UnregisterOnDrop {
+            state: Arc::clone(&state),
+            connection_id: "conn_old".to_string(),
+            user_id: "user_test".to_string(),
+            device_id: Some("dev_1".to_string()),
+        };
+        drop(guard);
+
+        assert_eq!(state.registry.connection_count(), 1);
+        let active = state
+            .registry
+            .device("dev_1")
+            .expect("the replacement connection stays online");
+        assert_eq!(active.connection_id, "conn_new");
+    }
 }
