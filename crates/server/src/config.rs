@@ -60,6 +60,9 @@ pub struct Config {
     pub messages_per_second: u32,
     pub message_burst: u32,
     pub auth_attempts_per_minute: u32,
+    /// Separate budget for `/tickets`, so a device reconnecting cannot spend
+    /// its owner's login budget and every connection slot can obtain a ticket.
+    pub ticket_attempts_per_minute: u32,
     pub allow_registration: bool,
     pub trusted_origins: Vec<String>,
     pub log_format: LogFormat,
@@ -275,6 +278,14 @@ impl Config {
             ));
         }
 
+        let max_connections_per_user: usize = parse("AIRPORT_MAX_CONNECTIONS_PER_USER", 20)?;
+        // Default to four tickets per connection slot: a reconnect storm can
+        // retry each device several times inside one window without starving
+        // the rest of the account.
+        let ticket_default = max_connections_per_user
+            .saturating_mul(4)
+            .try_into()
+            .unwrap_or(u32::MAX);
         let config = Self {
             bind_addr,
             public_url,
@@ -294,10 +305,14 @@ impl Config {
             messages_per_second: parse("AIRPORT_MESSAGES_PER_SECOND", 20)?,
             message_burst: parse("AIRPORT_MESSAGE_BURST", 40)?,
             auth_attempts_per_minute: parse("AIRPORT_AUTH_ATTEMPTS_PER_MINUTE", 10)?,
+            ticket_attempts_per_minute: parse(
+                "AIRPORT_TICKET_ATTEMPTS_PER_MINUTE",
+                ticket_default,
+            )?,
             allow_registration: parse_bool("AIRPORT_ALLOW_REGISTRATION", true)?,
             trusted_origins: parse_origins("AIRPORT_TRUSTED_ORIGINS", Vec::new())?,
             log_format,
-            max_connections_per_user: parse("AIRPORT_MAX_CONNECTIONS_PER_USER", 20)?,
+            max_connections_per_user,
             max_devices_per_user: parse("AIRPORT_MAX_DEVICES_PER_USER", 25)?,
             replay_batch: parse("AIRPORT_REPLAY_BATCH", 100)?,
             require_e2ee: parse_bool("AIRPORT_REQUIRE_E2EE", false)?,
@@ -391,6 +406,12 @@ impl Config {
             10_000,
         )?;
         range(
+            "AIRPORT_TICKET_ATTEMPTS_PER_MINUTE",
+            self.ticket_attempts_per_minute as i64,
+            1,
+            1_000_000,
+        )?;
+        range(
             "AIRPORT_MAX_DEVICES_PER_USER",
             self.max_devices_per_user,
             1,
@@ -432,6 +453,7 @@ impl Config {
             messages_per_second: 50,
             message_burst: 100,
             auth_attempts_per_minute: 1000,
+            ticket_attempts_per_minute: 80,
             allow_registration: true,
             trusted_origins: Vec::new(),
             log_format: LogFormat::Text,

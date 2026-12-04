@@ -270,6 +270,11 @@ impl AckFrame {
         if !valid_id(&self.msg_id) {
             return Err(ProtocolError::Invalid("msgId is not valid".into()));
         }
+        if self.seq.is_some_and(|seq| seq <= 0) {
+            return Err(ProtocolError::Invalid(
+                "seq must be a positive mailbox sequence number".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -336,6 +341,18 @@ mod tests {
         let mut message = sample();
         message.event = "bad event".into();
         assert!(message.validate(1024).is_err());
+    }
+
+    #[test]
+    fn acks_reject_non_positive_sequence_numbers() {
+        let mut ack = AckFrame::new("m-1");
+        assert!(ack.validate().is_ok());
+        ack.seq = Some(-1);
+        assert!(ack.validate().is_err());
+        ack.seq = Some(0);
+        assert!(ack.validate().is_err());
+        ack.seq = Some(1);
+        assert!(ack.validate().is_ok());
     }
 
     #[test]

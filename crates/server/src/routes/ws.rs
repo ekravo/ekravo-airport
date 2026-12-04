@@ -463,7 +463,16 @@ async fn handle_ack(
                 }
             }
         }
-        Ok(None) => {}
+        Ok(None) => {
+            // A `seq` that matches no unacknowledged row is not a no-op: the
+            // peer must learn the ack was not applied so it can redeliver.
+            send_error(
+                handle,
+                ErrorCode::NotFound,
+                "no queued message matches that acknowledgement",
+                Some(ack.msg_id.clone()),
+            );
+        }
         Err(error) => tracing::error!(error = %error, "could not acknowledge a message"),
     }
 
@@ -644,6 +653,10 @@ async fn route_to_device(
         StoreError::MailboxFull => (
             ErrorCode::MailboxFull,
             "the device mailbox is full; try again later".to_string(),
+        ),
+        StoreError::DeviceUnavailable => (
+            ErrorCode::RecipientUnavailable,
+            "the target device is not available".to_string(),
         ),
         StoreError::Sqlx(error) => db_error(error),
     })?;

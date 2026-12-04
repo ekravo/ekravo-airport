@@ -107,6 +107,17 @@ fn validate_password(password: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Hash a registration password. Extracted so the unit test can prove the
+/// duplicate-account path still performs the hash before it answers.
+fn hash_registration_password(password: &str) -> Result<String, ApiError> {
+    #[cfg(test)]
+    REGISTRATION_HASHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    hash_password(password)
+}
+
+#[cfg(test)]
+static REGISTRATION_HASHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Create a refresh token row and mint an access token.
 async fn issue_session(state: &Arc<AppState>, user: &UserRow) -> Result<AuthResponse, ApiError> {
     let (access_token, expires_in) = issue_access_token(
@@ -149,6 +160,14 @@ pub async fn register(
     }
 
     let email = normalize_email(&request.email)?;
+    if !state.http_limits.check(
+        &format!("register-email:{email}"),
+        state.config.auth_attempts_per_minute,
+    ) {
+        return Err(ApiError::too_many_requests(
+            "too many registration attempts; try again shortly",
+        ));
+    }
     validate_password(&request.password)?;
     let display_name = request
         .display_name
@@ -165,6 +184,11 @@ pub async fn register(
         ));
     }
 
+    // Hash before looking the address up. A duplicate registration must pay the
+    // same Argon2id cost as a new one, otherwise a taken address answers in
+    // milliseconds and a free one in tens of milliseconds, which turns this
+    // endpoint into an account-enumeration oracle.
+    let password_hash = hash_registration_password(&request.password)?;
     if store::user_by_email(&state.pool, &email).await?.is_some() {
         return Err(ApiError::conflict(
             "an account with that email already exists",
@@ -172,7 +196,6 @@ pub async fn register(
     }
 
     let user_id = new_id("usr");
-    let password_hash = hash_password(&request.password)?;
     match store::create_user_guarded(
         &state.pool,
         &user_id,
@@ -367,4 +390,62 @@ pub async fn me(
         user: UserDto::from(&user),
         devices,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    async fn state() -> Arc<AppState> {
+        let config = crate::config::Config::dev_defaults();
+        let pool = crate::db::connect(&config.database_url, 1)
+            .await
+            .expect("database");
+        crate::db::migrate(&pool).await.expect("schema");
+        Arc::new(AppState::new(config, pool))
+    }
+
+    fn request(email: &str) -> ApiJson<RegisterRequest> {
+        ApiJson(RegisterRequest {
+            email: email.into(),
+            password: "correct horse battery staple".into(),
+            display_name: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn duplicate_registration_still_pays_the_password_hash() {
+        let state = state().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4000));
+        REGISTRATION_HASHES.store(0, Ordering::Relaxed);
+
+        register(
+            State(state.clone()),
+            ConnectInfo(addr),
+            HeaderMap::new(),
+            request("oracle@example.com"),
+        )
+        .await
+        .expect("first registration");
+        assert_eq!(REGISTRATION_HASHES.load(Ordering::Relaxed), 1);
+
+        let error = match register(
+            State(state),
+            ConnectInfo(addr),
+            HeaderMap::new(),
+            request("oracle@example.com"),
+        )
+        .await
+        {
+            Ok(_) => panic!("a duplicate address must conflict"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(
+            REGISTRATION_HASHES.load(Ordering::Relaxed),
+            2,
+            "the duplicate path must hash before it answers"
+        );
+    }
 }

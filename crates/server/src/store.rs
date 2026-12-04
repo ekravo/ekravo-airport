@@ -1,6 +1,6 @@
 use sqlx::SqlitePool;
 
-use crate::error::is_unique_violation;
+use crate::error::{is_unique_violation, ApiError};
 use crate::util::now_secs;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -92,8 +92,20 @@ pub struct MessageRow {
 pub enum StoreError {
     #[error("mailbox full")]
     MailboxFull,
+    #[error("device is not available for a grant")]
+    DeviceUnavailable,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
+}
+
+impl From<StoreError> for ApiError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::DeviceUnavailable => ApiError::not_found("device not found"),
+            StoreError::MailboxFull => ApiError::internal("the request could not be completed"),
+            StoreError::Sqlx(error) => error.into(),
+        }
+    }
 }
 
 // --- Users ------------------------------------------------------------------
@@ -189,6 +201,36 @@ pub async fn user_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
 
 // --- Refresh tokens ---------------------------------------------------------
 
+/// Live refresh sessions kept per account. Every login inserts a row with a
+/// 30-day lifetime; without a cap a long-lived account grows them without bound
+/// and no client can ever prune another device's session.
+pub const MAX_LIVE_REFRESH_TOKENS: i64 = 20;
+
+/// Evict the oldest live refresh rows beyond `keep` for one account. Ordering
+/// uses `rowid` as the tiebreaker because several logins can share a
+/// second-precision `created_at`.
+async fn prune_live_refresh_tokens(
+    connection: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    keep: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM refresh_tokens
+         WHERE id IN (
+             SELECT id FROM refresh_tokens
+             WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT -1 OFFSET ?
+         )",
+    )
+    .bind(user_id)
+    .bind(now_secs())
+    .bind(keep)
+    .execute(connection)
+    .await
+    .map(|_| ())
+}
+
 pub async fn insert_refresh_token(
     pool: &SqlitePool,
     id: &str,
@@ -196,6 +238,7 @@ pub async fn insert_refresh_token(
     token_hash: &str,
     expires_at: i64,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -204,9 +247,11 @@ pub async fn insert_refresh_token(
     .bind(token_hash)
     .bind(expires_at)
     .bind(now_secs())
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    prune_live_refresh_tokens(&mut tx, user_id, MAX_LIVE_REFRESH_TOKENS).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn refresh_by_hash(
@@ -272,6 +317,7 @@ pub async fn rotate_refresh_token(
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    prune_live_refresh_tokens(&mut tx, user_id, MAX_LIVE_REFRESH_TOKENS).await?;
     tx.commit().await?;
     Ok(Some(()))
 }
@@ -599,7 +645,25 @@ pub async fn consume_ticket(
 
 // --- Grants -----------------------------------------------------------------
 
-pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), sqlx::Error> {
+pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), StoreError> {
+    // Ownership and revocation are read on the route, but the insert must
+    // re-check inside the same write transaction: a concurrent `revoke_device`
+    // can commit between that read and this INSERT and leave an active grant on
+    // a revoked device.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let revoked: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?")
+            .bind(&grant.device_id)
+            .bind(&grant.owner_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match revoked {
+        Some(None) => {}
+        Some(Some(_)) | None => {
+            tx.rollback().await?;
+            return Err(StoreError::DeviceUnavailable);
+        }
+    }
     sqlx::query(
         "INSERT INTO grants
          (id, device_id, owner_user_id, grantee_user_id, label, allowed_events, created_at)
@@ -612,9 +676,10 @@ pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), sql
     .bind(&grant.label)
     .bind(&grant.allowed_events)
     .bind(grant.created_at)
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn grants_owned_by(
@@ -664,12 +729,28 @@ pub async fn active_grant(
 }
 
 pub async fn revoke_grant(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    // Revoking a share also drops the grantee's still-queued messages for that
+    // device. Policy: a grant authorizes future delivery, so mail accepted under
+    // it must not reach the device after the share is gone. Already-delivered
+    // messages are left alone; only unacknowledged rows are removed.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let result =
         sqlx::query("UPDATE grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
             .bind(now_secs())
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+    sqlx::query(
+        "DELETE FROM messages
+         WHERE acked_at IS NULL
+           AND target_device_id = (SELECT device_id FROM grants WHERE id = ?)
+           AND sender_user_id = (SELECT grantee_user_id FROM grants WHERE id = ?)",
+    )
+    .bind(id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 

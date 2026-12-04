@@ -6,10 +6,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use airport_server::auth::sha256_hex;
 use airport_server::config::Config;
 use airport_server::db;
 use airport_server::routes;
 use airport_server::state::AppState;
+use airport_server::store::{self, GrantRow, MAX_LIVE_REFRESH_TOKENS};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -1131,7 +1133,7 @@ async fn oversized_http_bodies_use_the_error_envelope() {
 #[tokio::test]
 async fn ticket_creation_is_rate_limited_per_account() {
     let mut config = Config::dev_defaults();
-    config.auth_attempts_per_minute = 1;
+    config.ticket_attempts_per_minute = 1;
     let server = spawn_with(config).await;
     let (access, _) = register(&server, "tickets-rate@example.com").await;
 
@@ -1724,4 +1726,193 @@ async fn two_parallel_refreshes_yield_exactly_one_success() {
         statuses.contains(&401),
         "the replaying refresh must be rejected: {statuses:?}"
     );
+}
+
+#[tokio::test]
+async fn refresh_tokens_are_capped_and_the_oldest_is_evicted() {
+    let server = spawn().await;
+    let (_access, first_refresh) = register_session(&server, "refresh-cap@example.com").await;
+    for _ in 0..MAX_LIVE_REFRESH_TOKENS {
+        let (status, body) = post(
+            &server,
+            "/api/v1/auth/login",
+            json!({ "email": "refresh-cap@example.com", "password": PASSWORD }),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "login failed: {body}");
+    }
+    let now = airport_server::util::now_secs();
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM refresh_tokens WHERE revoked_at IS NULL AND expires_at > ?",
+    )
+    .bind(now)
+    .fetch_one(&server.state.pool)
+    .await
+    .expect("count");
+    assert_eq!(live, MAX_LIVE_REFRESH_TOKENS, "live sessions are capped");
+    let oldest: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM refresh_tokens WHERE token_hash = ?")
+            .bind(sha256_hex(&first_refresh))
+            .fetch_one(&server.state.pool)
+            .await
+            .expect("oldest");
+    assert_eq!(oldest, 0, "the oldest session is the one evicted");
+}
+
+#[tokio::test]
+async fn each_device_has_its_own_ticket_budget() {
+    let mut config = Config::dev_defaults();
+    config.ticket_attempts_per_minute = 1;
+    let server = spawn_with(config).await;
+    let (access, _) = register(&server, "ticket-budget@example.com").await;
+    let (_, first) = pair_device(&server, &access, "First").await;
+    let (_, second) = pair_device(&server, &access, "Second").await;
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "device" }),
+        Some(&first),
+    )
+    .await;
+    assert_eq!(status, 201, "first device ticket: {body}");
+    let (status, body) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "device" }),
+        Some(&second),
+    )
+    .await;
+    assert_eq!(
+        status, 201,
+        "second device must not share the budget: {body}"
+    );
+    let (status, body) = post(
+        &server,
+        "/api/v1/tickets",
+        json!({ "kind": "device" }),
+        Some(&first),
+    )
+    .await;
+    assert_eq!(status, 429, "one device is still limited: {body}");
+}
+
+#[tokio::test]
+async fn revoked_grant_notifies_the_grantee_and_drops_queued_mail() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "notify-owner@example.com").await;
+    let (guest, _) = register(&server, "notify-guest@example.com").await;
+    let (device_id, credential) = pair_device(&server, &owner, "Shared").await;
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "notify-guest@example.com",
+            "allowedEvents": ["*"]
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    let grant_id = grant["id"].as_str().expect("grant id").to_string();
+
+    let guest_ticket = ticket(&server, &guest, "client").await;
+    let mut guest_socket = connect(&server, &guest_ticket).await;
+    read_type(&mut guest_socket, "welcome").await;
+    send_frame(
+        &mut guest_socket,
+        message(
+            &device_id,
+            "queued-before-revoke",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut guest_socket, "ack").await["status"],
+        "queued"
+    );
+
+    let (status, _) = delete(&server, &format!("/api/v1/grants/{grant_id}"), &owner).await;
+    assert_eq!(status, 204);
+    let revoked = read_type(&mut guest_socket, "grant.revoked").await;
+    assert_eq!(revoked["grantId"], grant_id);
+    assert_eq!(revoked["deviceId"], device_id);
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), device.next())
+            .await
+            .is_err(),
+        "mail queued before the revoke must not be delivered afterwards"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_cannot_be_created_on_a_revoked_device() {
+    let server = spawn().await;
+    let (owner, owner_id) = register(&server, "toctou-owner@example.com").await;
+    let (_guest, guest_id) = register(&server, "toctou-guest@example.com").await;
+    let (device_id, _) = pair_device(&server, &owner, "Racy").await;
+    let (status, _) = delete(&server, &format!("/api/v1/devices/{device_id}"), &owner).await;
+    assert_eq!(status, 204);
+
+    // Bypass the route's pre-check and go straight to the store, the way a
+    // request that read the device before the revoke would.
+    let error = store::create_grant(
+        &server.state.pool,
+        &GrantRow {
+            id: "grant_racy".into(),
+            device_id: device_id.clone(),
+            owner_user_id: owner_id,
+            grantee_user_id: guest_id,
+            label: None,
+            allowed_events: "[\"*\"]".into(),
+            created_at: 1,
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect_err("a revoked device cannot gain a grant");
+    assert!(matches!(error, store::StoreError::DeviceUnavailable));
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM grants WHERE device_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&device_id)
+    .fetch_one(&server.state.pool)
+    .await
+    .expect("count");
+    assert_eq!(active, 0);
+}
+
+#[tokio::test]
+async fn acks_reject_bad_sequences_and_report_unknown_rows() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "ack-seq@example.com").await;
+    let (_device_id, credential) = pair_device(&server, &access, "Acking").await;
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "ack", "msgId": "negative", "seq": -1 }),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut device, "error").await["code"],
+        "invalid_frame"
+    );
+
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "ack", "msgId": "unknown", "seq": 999 }),
+    )
+    .await;
+    assert_eq!(read_type(&mut device, "error").await["code"], "not_found");
 }
