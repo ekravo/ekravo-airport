@@ -20,9 +20,9 @@ cp .env.example .env
 cargo run -p airport-server
 ```
 
-The example ships `AIRPORT_BIND_ADDR=0.0.0.0:8787`; change it to
-`127.0.0.1:8787` if you want a loopback-only listener. The server logs the
-address it binds.
+The example ships `AIRPORT_BIND_ADDR` commented out, so the compiled default
+`127.0.0.1:8787` applies. Uncomment it only to choose a public bind, and only
+behind a TLS proxy or with in-process TLS. The server logs the address it binds.
 
 ## 2. Create an account and a pairing code
 
