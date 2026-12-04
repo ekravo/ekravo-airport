@@ -21,7 +21,7 @@ command on a device.
 
 | Risk | Control |
 | --- | --- |
-| Credential theft from a URL or proxy log | WebSockets use single-use 90 s tickets; device credentials stay in headers |
+| Credential theft from a URL or proxy log | WebSockets use single-use 90 s tickets (default; configurable 15–600 s); device credentials stay in headers |
 | Password database leak | Argon2id with per-password salt |
 | Stolen refresh token replayed | Refresh tokens rotate; reuse revokes the whole family |
 | Access token still live after sign-out | `logout` increments `users.token_epoch`; every token carries the epoch and is rejected once it moves |
@@ -29,31 +29,77 @@ command on a device.
 | Identity spoofing in a frame | Sender identity and connection id are injected by the server |
 | Replay of a message | `(target device, sender, msgId)` uniqueness; tickets and pairing codes are single-use |
 | Resource exhaustion | Frame/payload ceilings, bounded socket queues, mailbox caps, token buckets, per-IP windows |
-| Payload inspection by the relay | Optional E2EE; the server only sees ciphertext and public metadata |
+| Payload inspection by the relay, *when the client encrypts* | E2EE is off by default; when it is on, the relay forwards opaque bytes and stores ciphertext |
+| Payload confidentiality in the default configuration | **Not provided.** Payloads are stored and replayed as plaintext |
 | Silent logging of content | No payload, token, password, or email is logged; ids and sizes only |
 | Revoked device continuing | Live socket is told `revoked`, then closed; credential stops authenticating |
 
+## What Airport does not protect against
+
+These are outside the design, not gaps waiting to be closed:
+
+- **A hostile operator.** The threat model trusts whoever runs the server. It
+  reads every plaintext payload and can substitute the public key it hands to a
+  sender. Self-host if the relay is not yours.
+- **Plaintext payloads in the default configuration.** E2EE is opt-in
+  (`AIRPORT_REQUIRE_E2EE` defaults to `false`), so unless a client encrypts, the
+  payload is stored and replayed in the clear.
+- **Encryption at rest.** The SQLite file is not encrypted. Anyone who can read
+  the file — or a backup of it — reads every plaintext payload, every user row,
+  and every hashed credential. Use filesystem or volume encryption and
+  restrict file permissions.
+- **Metadata.** The relay knows and stores the routing envelope: see
+  [Metadata and enumeration](#metadata-and-enumeration). There is no cover
+  traffic and no padding, so message sizes and timing are visible.
+- **Key authenticity.** Nothing verifies that a device's published public key
+  belongs to that device. There is no fingerprint comparison, pinning, or
+  transparency log.
+- **Device attestation.** A compromised device is an authenticated device. Its
+  credential plus its local private key read all queued mail for it, and
+  revoking it re-keys nothing that was already delivered.
+- **A device that exposes dangerous events.** See
+  [Designing a safe device](#designing-a-safe-device).
+- **Multi-node replay guarantees.** The relay is single-node; there is no
+  cross-instance handoff of a mailbox or a socket.
+
 ## Credentials
 
-- **Passwords** are hashed with Argon2id (`argon2` defaults) and never logged.
-  Login performs the same expensive work for unknown accounts, so timing does not
-  reveal whether an address exists.
+- **Passwords** are hashed with Argon2id at the `argon2` crate defaults
+  (m = 19456 KiB, t = 2, p = 1) with a per-password salt, and never logged.
+  Login performs the same expensive work for unknown accounts (it verifies
+  against a fixed dummy hash), so timing does not reveal whether an address
+  exists.
 - **Access tokens** are HS256 JWTs with `iss=ekravo-airport`, `typ=access`, a
-  unique `jti`, and a 15-minute lifetime. The secret must be at least 32
-  characters; rotating it invalidates every access token immediately.
-- **Refresh tokens** are 32 random bytes, stored only as SHA-256 hashes. Every
-  refresh rotates the token in a single transaction: revoking the old row and
-  inserting its replacement cannot be split by two simultaneous requests.
-  Presenting an already-rotated token is treated as theft: every refresh token
-  for that account is revoked.
+  unique `jti`, and a 15-minute default lifetime
+  (`AIRPORT_ACCESS_TOKEN_TTL_SECS`). The secret must be at least 32 bytes of
+  UTF-8; rotating it invalidates every access token immediately. Every token also
+  carries the account's `token_epoch`, which `logout` increments — so a token is
+  dead at sign-out, not at expiry.
+- **Refresh tokens** are 32 random bytes, stored only as SHA-256 hashes, 30 days
+  by default (`AIRPORT_REFRESH_TOKEN_TTL_SECS`). The hash is unsalted, which is
+  only acceptable because the input already has 256 bits of entropy; never copy
+  this pattern for a password. Every refresh rotates the token in a single
+  transaction: revoking the old row and inserting its replacement cannot be split
+  by two simultaneous requests. Presenting an already-rotated token is treated as
+  theft: every refresh token for that account is revoked.
 - **Device credentials** are `airport_dev_` plus 32 random bytes, stored as a
-  SHA-256 hash with a 16-character indexed prefix. The prefix narrows the lookup;
-  the full hash is compared in constant time.
+  SHA-256 hash with a 16-hex-character indexed prefix. The prefix narrows the
+  lookup to one 64-bit bucket as a single SQL predicate, and the same predicate
+  matches the full `credential_hash`, so a prefix collision cannot authenticate.
+  The Rust side re-checks the returned hash against the presented one before
+  trusting the row. Both comparisons are over the SHA-256 of a 256-bit random
+  secret, never the secret itself, so a timing oracle on the comparison reveals
+  neither the credential nor a usable prefix.
 - **Pairing codes** are `airport_pair_` plus 24 random bytes, stored hashed,
-  single-use, ten minutes, IP rate-limited.
+  single-use, ten minutes by default (`AIRPORT_PAIRING_TTL_SECS`), and
+  rate-limited per account.
 - **Connection tickets** are 32 random bytes, stored hashed, single-use, 90
-  seconds. They appear in a URL by necessity; their lifetime and single use are
-  what make that acceptable.
+  seconds by default and configurable in 15–600 s (`AIRPORT_TICKET_TTL_SECS`).
+  They appear in a URL by necessity; their lifetime and single use are what make
+  that acceptable.
+- **The published development secret is rejected.** `AIRPORT_JWT_SECRET` set to
+  the value published in this repository fails startup validation, because anyone
+  with the source could otherwise forge access tokens.
 
 ### Client-side storage
 
@@ -111,7 +157,9 @@ Defaults; all configurable.
 | Messages per second per socket | 20, burst 40 |
 | Auth attempts per IP per minute | 10 |
 | WebSocket connection attempts per IP per minute | 600 |
-| Pairing-code, ticket, and grant requests per account per minute | 10 |
+| Pairing-code requests per account per minute | 10 |
+| Grant requests per account per minute | 10 |
+| Ticket requests per minute | 80 (4 × connections per account), keyed per device when a device credential is used, else per account |
 | HTTP API request deadline | 30 seconds |
 | WebSocket write deadline | 10 seconds |
 | Offline mailbox per device | 500 messages |
@@ -120,22 +168,30 @@ Defaults; all configurable.
 | Devices per account | 25 |
 | Connections per account | 20 |
 
-Exceeding a per-connection rate returns `rate_limited` rather than closing the
-socket. Exceeding a payload limit is rejected during validation, before the
-payload is processed. The per-account connection cap is reserved atomically when
-the socket is established and released when it ends, so a burst of minted
-tickets cannot exceed it or leak a slot.
+Exceeding the message rate returns `rate_limited`; exceeding the ack budget
+returns `slow_down`. Neither closes the socket. Acks have their own bucket at
+four times the message budget (80/s with burst 160 by default) because every ack
+is a SQLite write, and `slow_down` rather than `rate_limited` tells the peer the
+frame was not processed and will be replayed. Exceeding a payload limit is
+rejected during validation, before the payload is processed.
+
+The per-account connection cap is reserved atomically when the socket is
+established and released when it ends, so a burst of minted tickets cannot exceed
+it or leak a slot.
 
 ## End-to-end encryption
 
-E2EE is optional per message. When used, Airport forwards opaque bytes.
+E2EE is optional per message and **off by default**. When a sender encrypts,
+Airport forwards opaque bytes. The construction below is the same one specified in
+[Protocol → End-to-end encryption](protocol.md#end-to-end-encryption); that
+section is the canonical description, this one is the operational summary.
 
 ### Construction
 
 For a sender with an ephemeral X25519 key `e` and a recipient with long-term
 public key `R`:
 
-```
+```text
 shared = X25519(e_private, R)
 key    = HKDF-SHA256(
            ikm  = shared,
@@ -158,16 +214,31 @@ re-label or replay a ciphertext under a different id without detection.
 
 ### Properties
 
-- Airport cannot read the payload.
-- A new ephemeral key per message means compromise of an *ephemeral* secret does
-  not expose other messages.
-- Compromise of a long-term private key exposes messages encrypted to that key,
-  past and future. This is static-recipient encryption, not a full Double Ratchet;
-  it provides no post-compromise healing. Do not describe it as more than it is.
-- Metadata is still visible to Airport: who talks to whom, when, message sizes,
-  event names, and message ids. If that is sensitive, operate your own Airport.
+- **Airport cannot read the payload when the sender encrypts, and only against a
+  passive relay.** The recipient's long-term public key is whatever the server
+  last stored on the device row, and nothing in the client or in the device CLI
+  verifies that key out of band — there is no fingerprint comparison and no
+  pinning step. A hostile or compromised server can hand a sender a substituted
+  key and read everything. Treat E2EE as protection against a passive relay and
+  against payloads sitting in the database, not against an operator who wants
+  your traffic.
+- A new ephemeral key per message gives forward secrecy *against compromise of
+  that ephemeral key*: it exposes that one message, not the others.
+- Compromise of a recipient's long-term private key exposes messages encrypted to
+  that key, past and future. This is static-recipient encryption, not a full
+  Double Ratchet; it provides no post-compromise healing. Do not describe it as
+  more than it is.
+- A stolen device credential *plus* that device's private key reads every queued
+  E2EE message for the device. Revoking the device stops new mail; it does not
+  re-key or retract what the thief already has.
+- The full routing envelope stays visible to Airport even when E2EE is used:
+  sender and recipient ids, sender and target connection ids, timestamps,
+  message sizes, event names, `contentType`, `replyTo`, message ids, the
+  `enc.plainType` hint, and how long a device was offline. If that is sensitive,
+  operate your own Airport.
 - The server validates the header shape (algorithm, 32-byte key, 12-byte nonce,
-  minimum ciphertext length). It cannot validate authenticity.
+  minimum ciphertext length) and rejects an all-zero public key. It cannot
+  validate authenticity or bind a key to a device.
 - Plaintext mode exists for compatibility and debugging. Set
   `AIRPORT_REQUIRE_E2EE=true` to refuse unencrypted application messages. This
   affects every client, including devices that only speak plaintext.
@@ -181,9 +252,13 @@ This is inherent to signing in by email and to sharing by email. If that matters
 for your deployment, close registration, distribute invitations out of band, and
 avoid the sharing flow.
 
-Airport also sees message metadata even with E2EE: sender and recipient ids,
-timestamps, sizes, event names, and message ids. Operating your own instance is
-the only way to keep that from a third-party relay.
+Airport also sees the full routing envelope even with E2EE: sender and recipient
+ids, sender and target connection ids, timestamps, message sizes, event names,
+`contentType`, `replyTo`, message ids, the `enc.plainType` hint, and how long a
+device was offline before it collected its mail. The list is the whole envelope,
+not a sample — there is no field in a stored message the relay does not read.
+Operating your own instance is the only way to keep that from a third-party
+relay.
 
 ## Logging and privacy
 
@@ -197,10 +272,13 @@ the only way to keep that from a third-party relay.
   server-side only. API requests have a 30-second deadline and WebSocket writes
   have a 10-second deadline, so a slow peer cannot hold a task forever.
 - The database necessarily stores message payloads for offline devices, because
-  delivery requires it. With E2EE those payloads are ciphertext. Retention is
-  bounded by `AIRPORT_RETENTION_SECS`.
-- Pairing codes and tickets are deleted an hour after expiry; acknowledged
-  messages after the retention window.
+  delivery requires it. **The database is not encrypted at rest.** With E2EE
+  those payloads are ciphertext; in the default plaintext mode they are readable
+  by anyone who can read the file or a backup. Enable full-disk or volume
+  encryption and keep the file's permissions tight. Retention is bounded by
+  `AIRPORT_RETENTION_SECS`.
+- Pairing codes and tickets are deleted an hour after expiry; messages are
+  deleted once they pass the retention window, acknowledged or not.
 
 ## Designing a safe device
 
@@ -221,13 +299,18 @@ Rules for device implementations:
 
 ## Operator checklist
 
-- [ ] `AIRPORT_JWT_SECRET` is at least 32 random bytes, stored outside the repo.
+- [ ] `AIRPORT_JWT_SECRET` is at least 32 random bytes, stored outside the repo
+      and not the development value published in the repository (startup refuses
+      it).
 - [ ] TLS is enabled, or a trusted proxy terminates it.
 - [ ] `AIRPORT_TRUSTED_ORIGINS` lists only your real web origins.
 - [ ] `AIRPORT_ALLOW_REGISTRATION` matches your policy (first account always
       works; close registration afterwards).
 - [ ] `AIRPORT_TRUST_PROXY` is true only behind a controlled proxy.
 - [ ] The database file and `.env` are readable only by the service account.
+- [ ] The database is not encrypted by Airport; full-disk or volume encryption is
+      on, and plaintext-mode payloads are treated as readable by anyone who can
+      read the file.
 - [ ] Backups exist and a restore has been tested.
 - [ ] `/healthz` and `/readyz` are monitored.
 - [ ] Logs are shipped somewhere with retention, and access is restricted.
