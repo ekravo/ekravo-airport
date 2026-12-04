@@ -65,11 +65,58 @@ impl DeviceConfig {
                 path.display()
             )
         })?;
-        serde_json::from_str(&raw).context("the device config is not valid JSON")
+        let config: Self =
+            serde_json::from_str(&raw).context("the device config is not valid JSON")?;
+        // The stored server is where the credential goes on every reconnect, so
+        // a config written by an older version, or edited by hand, is checked on
+        // the way in as well as on the way out.
+        Self::validate_server(&config.server)
+            .with_context(|| format!("the device config at {} is unusable", path.display()))?;
+        Ok(config)
     }
 
     pub fn save(&self) -> Result<()> {
         self.save_to(&Self::path()?)
+    }
+
+    /// The server URL decides where the bearer credential is sent for the whole
+    /// life of this device, so the scheme is validated both when the config is
+    /// written and when it is read: `https` anywhere, `http` only for a loopback
+    /// host. `pair --server http://airport.example.com` would otherwise send the
+    /// credential in cleartext on every reconnect, forever.
+    fn validate_server(server: &str) -> Result<()> {
+        let Some((scheme, rest)) = server.split_once("://") else {
+            return Err(anyhow::anyhow!(
+                "the server URL `{server}` has no scheme; use https://host[:port]"
+            ));
+        };
+        match scheme {
+            "https" => Ok(()),
+            "http" => {
+                if loopback_host(rest) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "the server URL `{server}` uses http:// for a host that is not loopback, \
+                         so the device credential and every message would cross the network in \
+                         cleartext; use https://"
+                    ))
+                }
+            }
+            other => Err(anyhow::anyhow!(
+                "the server URL `{server}` uses the unsupported scheme `{other}`; use https://"
+            )),
+        }
+    }
+
+    /// Whether the config path is Airport's own default, which is the only
+    /// directory this process is allowed to harden. A user-supplied
+    /// `AIRPORT_DEVICE_CONFIG` names a parent they chose.
+    fn is_default_path(path: &Path) -> bool {
+        if std::env::var_os("AIRPORT_DEVICE_CONFIG").is_some() {
+            return false;
+        }
+        Self::path().is_ok_and(|default| default == path)
     }
 
     /// Writes the config to `path` atomically and owner-only.
@@ -80,11 +127,21 @@ impl DeviceConfig {
     /// file inherits the user profile ACLs; SECURITY.md documents that a
     /// production client should use DPAPI or the credential manager there.
     fn save_to(&self, path: &Path) -> Result<()> {
+        Self::validate_server(&self.server)?;
+        self.write(path, Self::is_default_path(path))
+    }
+
+    fn write(&self, path: &Path, restrict: bool) -> Result<()> {
         let dir = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("the device config path has no directory"))?;
         fs::create_dir_all(dir)?;
-        restrict_dir(dir)?;
+        // Only the directory Airport created itself is hardened. `chmod` on the
+        // parent of a user-supplied path would be a privilege surprise:
+        // `AIRPORT_DEVICE_CONFIG=/device.json` would run `chmod("/", 0700)`.
+        if restrict {
+            restrict_dir(dir)?;
+        }
         let temporary = path.with_extension("tmp");
         let data = serde_json::to_vec_pretty(self)?;
 
@@ -141,6 +198,23 @@ fn restrict_dir(path: &std::path::Path) -> Result<()> {
     permissions.set_mode(0o700);
     fs::set_permissions(path, permissions)?;
     Ok(())
+}
+
+/// True when `rest` (the part after `scheme://`) names a host on this machine:
+/// `localhost`, or any loopback IP such as `127.0.0.1`, `127.0.0.53`, or `[::1]`.
+fn loopback_host(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(host, _)| host),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(not(unix))]
@@ -230,7 +304,7 @@ mod tests {
 
         let dir = TempDir::new("mode");
         let path = dir.join("device.json");
-        sample().save_to(&path).expect("save");
+        sample().write(&path, true).expect("save");
 
         let mode = fs::metadata(&path).expect("metadata").permissions().mode();
         assert_eq!(
@@ -295,4 +369,131 @@ mod tests {
             "a failed save must not leave the private key in device.tmp"
         );
     }
+
+    /// `AIRPORT_DEVICE_CONFIG` names a parent the user chose. `chmod`-ing it to
+    /// 0700 is a privilege surprise (`=/device.json` would chmod `/`), so only
+    /// Airport's own default directory is hardened.
+    #[cfg(unix)]
+    #[test]
+    fn a_user_supplied_parent_is_never_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("user-supplied");
+        let path = dir.join("device.json");
+        let shared = 0o755;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(shared)).expect("loosen");
+
+        // The decision `save_to` makes for a path that is not the default one.
+        assert!(
+            !DeviceConfig::is_default_path(&path),
+            "a scratch path is not the default config path"
+        );
+        sample().write(&path, false).expect("save");
+
+        let mode = fs::metadata(dir.path())
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, shared, "the parent mode must be left alone");
+        // The file itself is still private.
+        let file_mode = fs::metadata(&path)
+            .expect("file metadata")
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o077, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_default_config_path_is_the_one_that_gets_hardened() {
+        // Serialised against the tests that set `AIRPORT_DEVICE_CONFIG`.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let saved = std::env::var_os("AIRPORT_DEVICE_CONFIG");
+        std::env::remove_var("AIRPORT_DEVICE_CONFIG");
+
+        let default = DeviceConfig::path().expect("a config directory");
+        assert!(DeviceConfig::is_default_path(&default));
+        assert!(!DeviceConfig::is_default_path(Path::new(
+            "/tmp/elsewhere.json"
+        )));
+
+        // An explicit override is a user choice even when it points at the
+        // default location, so the parent is never chmod-ed.
+        std::env::set_var("AIRPORT_DEVICE_CONFIG", &default);
+        assert!(!DeviceConfig::is_default_path(&default));
+
+        match saved {
+            Some(value) => std::env::set_var("AIRPORT_DEVICE_CONFIG", value),
+            None => std::env::remove_var("AIRPORT_DEVICE_CONFIG"),
+        }
+    }
+
+    #[test]
+    fn a_plaintext_non_loopback_server_is_rejected_at_save_and_load() {
+        let dir = TempDir::new("scheme");
+        let path = dir.join("device.json");
+
+        // Writing: `pair --server http://airport.example.com` must not persist.
+        let mut config = sample();
+        config.server = "http://airport.example.com".into();
+        let error = config
+            .save_to(&path)
+            .expect_err("cleartext must be refused");
+        assert!(error.to_string().contains("cleartext"), "{error}");
+        assert!(
+            !path.exists(),
+            "nothing may be written for a refused config"
+        );
+
+        // Reading: a config that already exists with that URL is refused too,
+        // because `run` reuses it for the life of the device.
+        let mut persisted = sample();
+        persisted.server = "https://airport.example.com".into();
+        fs::write(&path, serde_json::to_vec(&persisted).expect("serialize")).expect("seed");
+        let raw = fs::read_to_string(&path).expect("read");
+        let mut tampered: DeviceConfig = serde_json::from_str(&raw).expect("parse");
+        tampered.server = "http://airport.example.com".into();
+        fs::write(&path, serde_json::to_vec(&tampered).expect("serialize")).expect("rewrite");
+        let error = load_from(&path).expect_err("a cleartext server must not load");
+        assert!(error.to_string().contains("cleartext"), "{error}");
+
+        // https and loopback http both work.
+        for server in [
+            "https://airport.example.com",
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+        ] {
+            let mut config = sample();
+            config.server = server.into();
+            config
+                .save_to(&path)
+                .unwrap_or_else(|error| panic!("{server} must be accepted: {error}"));
+        }
+
+        for server in [
+            "http://airport.example.com",
+            "http://10.0.0.5:8787",
+            "http://user@airport.example.com",
+            "airport.example.com",
+            "ws://airport.example.com",
+            "ftp://airport.example.com",
+        ] {
+            let mut config = sample();
+            config.server = server.into();
+            assert!(config.save_to(&path).is_err(), "{server} must be rejected");
+        }
+    }
+
+    /// Mirrors `DeviceConfig::load` against an explicit path, so the test never
+    /// depends on the process-wide `AIRPORT_DEVICE_CONFIG`.
+    fn load_from(path: &Path) -> Result<DeviceConfig> {
+        let raw = fs::read_to_string(path)?;
+        let config: DeviceConfig = serde_json::from_str(&raw)?;
+        DeviceConfig::validate_server(&config.server)?;
+        Ok(config)
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

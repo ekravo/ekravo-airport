@@ -51,7 +51,10 @@ Requirements: Rust 1.89+. Node 20+ only if you want the TypeScript SDK.
    sed -i.bak "s|^AIRPORT_JWT_SECRET=.*|AIRPORT_JWT_SECRET=$(openssl rand -base64 48)|" .env
    ```
 
-2. Start the server. It binds `0.0.0.0:8787` by default:
+2. Start the server. It binds `127.0.0.1:8787` by default, so a plaintext
+   instance is not reachable from the network; set
+   `AIRPORT_BIND_ADDR=0.0.0.0:8787` to listen on every interface (as the
+   container images do):
 
    ```bash
    cargo run -p airport-server

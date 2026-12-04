@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 /// 32 zero bytes, base64 encoded. The stub never completes a handshake, so the
 /// key only has to parse.
-const SECRET_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+// A real 32-byte key: an all-zero key is rejected at load (W16).
+const SECRET_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 
 struct DeviceProcess {
     child: Child,
