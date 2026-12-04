@@ -8,8 +8,8 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use airport_server::db;
 use airport_server::store::{
@@ -23,10 +23,11 @@ struct TempDatabase {
 
 impl TempDatabase {
     fn new() -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
+        // A clock-derived suffix is not unique: two tests that start in the same
+        // tick pick the same directory, share one SQLite file, and see each
+        // other's rows. A process-local counter cannot collide.
+        static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
         let directory =
             std::env::temp_dir().join(format!("airport-store-{}-{unique}", std::process::id()));
         fs::create_dir_all(&directory).expect("temp directory");
