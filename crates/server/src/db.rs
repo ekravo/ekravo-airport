@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     replaced_by TEXT
 );
 CREATE INDEX IF NOT EXISTS refresh_tokens_user ON refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS refresh_tokens_expiry ON refresh_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS devices (
     id                TEXT PRIMARY KEY,
@@ -130,6 +131,7 @@ CREATE TABLE IF NOT EXISTS pairing_codes (
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pairing_codes_user ON pairing_codes(user_id);
+CREATE INDEX IF NOT EXISTS pairing_codes_expiry ON pairing_codes(expires_at);
 
 CREATE TABLE IF NOT EXISTS tickets (
     id          TEXT PRIMARY KEY,
@@ -155,6 +157,7 @@ CREATE TABLE IF NOT EXISTS grants (
 );
 CREATE INDEX IF NOT EXISTS grants_device ON grants(device_id);
 CREATE INDEX IF NOT EXISTS grants_grantee ON grants(grantee_user_id);
+CREATE INDEX IF NOT EXISTS grants_owner ON grants(owner_user_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS grants_active
     ON grants(device_id, grantee_user_id) WHERE revoked_at IS NULL;
 
@@ -189,3 +192,89 @@ CREATE INDEX IF NOT EXISTS messages_pending
     ON messages(target_device_id, seq) WHERE acked_at IS NULL;
 CREATE INDEX IF NOT EXISTS messages_retention ON messages(created_at);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn memory_pool() -> SqlitePool {
+        connect("sqlite::memory:", 1).await.expect("database")
+    }
+
+    /// The plan for `store::grants_owned_by`. A missing
+    /// `grants(owner_user_id, created_at)` index shows up as a `TEMP B-TREE`.
+    const GRANTS_OWNED_BY: &str =
+        "SELECT * FROM grants WHERE owner_user_id = ? AND revoked_at IS NULL ORDER BY created_at";
+
+    async fn query_plan(pool: &SqlitePool, sql: &str) -> String {
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .fetch_all(pool)
+                .await
+                .expect("query plan");
+        rows.into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn grants_owned_by_uses_an_index_instead_of_a_temp_btree() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.expect("schema");
+
+        let plan = query_plan(&pool, GRANTS_OWNED_BY).await;
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "grants_owned_by still sorts in a temporary b-tree:\n{plan}"
+        );
+        assert!(
+            plan.contains("grants_owner"),
+            "grants_owned_by does not use the grants_owner index:\n{plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_lookups_use_their_indexes() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.expect("schema");
+
+        let refresh = query_plan(&pool, "SELECT id FROM refresh_tokens WHERE expires_at < 1").await;
+        assert!(
+            refresh.contains("refresh_tokens_expiry"),
+            "refresh token expiry sweep is unindexed:\n{refresh}"
+        );
+
+        let pairing = query_plan(
+            &pool,
+            "SELECT code_hash FROM pairing_codes WHERE expires_at < 1",
+        )
+        .await;
+        assert!(
+            pairing.contains("pairing_codes_expiry"),
+            "pairing code expiry sweep is unindexed:\n{pairing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_is_idempotent() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.expect("first migrate");
+        migrate(&pool).await.expect("second migrate");
+
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+             ('grants_owner', 'refresh_tokens_expiry', 'pairing_codes_expiry')",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("indexes");
+        assert_eq!(indexes.len(), 3, "missing indexes: {indexes:?}");
+    }
+}

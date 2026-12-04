@@ -397,6 +397,15 @@ impl Config {
             10_000,
         )?;
         range("AIRPORT_REPLAY_BATCH", self.replay_batch, 1, 1_000_000)?;
+        // Clients treat 90 s of silence as a dead connection. A heartbeat above
+        // 120 s would make every client reconnect forever, so the documented
+        // contract is enforced for every constructor, not just `from_env`.
+        range(
+            "AIRPORT_HEARTBEAT_INTERVAL_SECS",
+            self.heartbeat_interval_secs as i64,
+            5,
+            120,
+        )?;
         Ok(())
     }
 
@@ -491,6 +500,28 @@ mod tests {
         let mut config = Config::dev_defaults();
         config.messages_per_second = 0;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_a_heartbeat_interval_that_breaks_the_silence_contract() {
+        // Clients reconnect after 90 s of silence, so a slower heartbeat would
+        // loop forever. `validate` must catch it for every constructor, not
+        // only for values read from the environment.
+        let mut config = Config::dev_defaults();
+        config.heartbeat_interval_secs = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::dev_defaults();
+        config.heartbeat_interval_secs = 4;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::dev_defaults();
+        config.heartbeat_interval_secs = 121;
+        assert!(config.validate().is_err());
+
+        let mut config = Config::dev_defaults();
+        config.heartbeat_interval_secs = 120;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

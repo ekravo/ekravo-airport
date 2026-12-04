@@ -56,10 +56,10 @@ pub fn validate_public_key(value: &str) -> Result<Vec<u8>, ProtocolError> {
 /// Validate an encryption header and base64 payload shape.
 pub fn validate_encryption(enc: &Encryption, payload: &str) -> Result<(), ProtocolError> {
     if enc.alg != E2EE_ALG {
-        return Err(ProtocolError::InvalidEncryption(format!(
-            "unsupported algorithm `{}`",
-            enc.alg
-        )));
+        // `enc.alg` is peer-chosen, so it is never echoed back.
+        return Err(ProtocolError::InvalidEncryption(
+            "unsupported algorithm".into(),
+        ));
     }
     validate_public_key(&enc.epk)
         .map_err(|_| ProtocolError::InvalidEncryption("epk is not a valid public key".into()))?;
@@ -122,6 +122,25 @@ mod tests {
         enc.alg = E2EE_ALG.into();
         assert!(validate_encryption(&enc, &B64.encode([0u8; 8])).is_err());
         assert!(validate_encryption(&enc, &B64.encode([0u8; 32])).is_ok());
+    }
+
+    #[test]
+    fn algorithm_errors_never_echo_the_peer_chosen_name() {
+        let enc = Encryption {
+            alg: "A".repeat(512),
+            epk: B64.encode([9u8; 32]),
+            nonce: B64.encode([1u8; NONCE_BYTES]),
+            plain_type: None,
+        };
+        let error = validate_encryption(&enc, &B64.encode([0u8; 32]))
+            .expect_err("an unknown algorithm is rejected");
+        let rendered = error.to_string();
+        assert!(
+            rendered.len() < 100,
+            "error message is {} bytes: {rendered}",
+            rendered.len()
+        );
+        assert!(!rendered.contains("AAAA"), "peer text echoed: {rendered}");
     }
 
     #[test]

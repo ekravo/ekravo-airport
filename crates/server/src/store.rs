@@ -686,13 +686,15 @@ pub async fn insert_message(
     }
 
     let now = now_secs();
+    // Count every unacknowledged row, expired or not. The sender chooses
+    // `ttlMs`, so an expiry-aware depth would let `ttlMs: 0` grow the mailbox
+    // without bound: each message would expire immediately and never be
+    // counted. Expired rows are removed by the retention sweep, not here.
     let depth: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages
-         WHERE target_device_id = ? AND acked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > ?)",
+         WHERE target_device_id = ? AND acked_at IS NULL",
     )
     .bind(new.target_device_id)
-    .bind(now)
     .fetch_one(&mut *tx)
     .await?;
     if depth >= new.queue_limit {
@@ -826,8 +828,10 @@ pub async fn ack_message_by_seq(
     .await
 }
 
-/// Fallback for peers that do not send `seq`: acknowledge only the newest
+/// Fallback for peers that do not send `seq`: acknowledge only the oldest
 /// unacknowledged row with this id, never every row that happens to share it.
+/// `seq` ascending matches replay order, so the row that was delivered first is
+/// the row that gets acknowledged.
 pub async fn ack_message_by_msg_id(
     pool: &SqlitePool,
     device_id: &str,
@@ -838,7 +842,7 @@ pub async fn ack_message_by_msg_id(
          WHERE id = (
              SELECT id FROM messages
              WHERE target_device_id = ? AND msg_id = ? AND acked_at IS NULL
-             ORDER BY seq DESC LIMIT 1
+             ORDER BY seq ASC LIMIT 1
          )
          RETURNING *",
     )
@@ -849,13 +853,32 @@ pub async fn ack_message_by_msg_id(
     .await
 }
 
+/// Rows deleted per statement by [`cleanup`]. A single unbounded `DELETE` over
+/// a large backlog holds the SQLite write lock for its whole duration, which
+/// stalls every `BEGIN IMMEDIATE` mailbox insert behind it.
+const CLEANUP_BATCH: i64 = 500;
+
 /// Drop old rows that no longer serve delivery, idempotency, or revocation.
 pub async fn cleanup(pool: &SqlitePool, retention_secs: i64) -> Result<(), sqlx::Error> {
     let cutoff = now_secs() - retention_secs;
-    sqlx::query("DELETE FROM messages WHERE created_at < ?")
+    loop {
+        let deleted = sqlx::query(
+            "DELETE FROM messages WHERE id IN (
+                 SELECT id FROM messages WHERE created_at < ? LIMIT ?
+             )",
+        )
         .bind(cutoff)
+        .bind(CLEANUP_BATCH)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
+        tracing::debug!(rows_affected = deleted, "retention cleanup batch");
+        if deleted < CLEANUP_BATCH as u64 {
+            break;
+        }
+        // Let queued inserts take the write lock between batches.
+        tokio::task::yield_now().await;
+    }
     sqlx::query("DELETE FROM pairing_codes WHERE expires_at < ?")
         .bind(now_secs() - 3600)
         .execute(pool)
