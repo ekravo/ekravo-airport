@@ -182,11 +182,18 @@ mod tests {
     fn nonce_and_payload_errors_never_echo_the_peer_supplied_text() {
         // Peer-controlled inputs are the algorithm name, the ephemeral key, the
         // nonce, and the payload. None of them may appear in a rendered error.
-        let secret_nonce = "NONCE".repeat(100);
+        // `*` is outside the base64 alphabet, so the nonce is genuinely
+        // undecodable and this exercises the "nonce is not valid base64" branch
+        // (a bare `"NONCE"` repeat decodes and hits the length branch instead).
+        let secret_nonce = "NONCE*".repeat(100);
         let mut enc = valid_enc();
         enc.nonce = secret_nonce.clone();
         let error = validate_encryption(&enc, &B64.encode([0u8; 32]))
             .expect_err("an undecodable nonce is rejected");
+        assert_eq!(
+            error,
+            ProtocolError::InvalidEncryption("nonce is not valid base64".into())
+        );
         let rendered = error.to_string();
         assert!(
             rendered.len() < 100,
