@@ -17,7 +17,9 @@ ciphertext the relay cannot read.
 The constraint is deliberate: one Rust binary, one SQLite file, one node. The
 live connection registry is in memory, so there is no second instance to join it
 (see [Architecture → Scaling](docs/architecture.md#scaling)). Delivery is
-at-least-once, so a device can see the same `msgId` twice and has to deduplicate.
+at-least-once across server crashes, so a device can see the same `msgId` twice
+and has to deduplicate; an acknowledged message can still be lost if the host
+loses power (see [Architecture → Durability](docs/architecture.md#durability)).
 Airport is MIT licensed and never requires an Ekravo account.
 
 ```

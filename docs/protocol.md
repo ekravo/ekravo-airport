@@ -199,9 +199,9 @@ Immediate receipt for a submitted `msg`, sent to its sender.
 
 | `status` | Meaning |
 | --- | --- |
-| `queued` | Stored for an offline device (or its socket queue is full) |
+| `queued` | Stored for an offline device (or its socket queue is full). Durable across a server crash, but see [Architecture → Durability](architecture.md#durability): a host power loss can still lose it |
 | `delivered` | Written to the device's live socket |
-| `duplicate` | This sender already stored this `msgId`; nothing was sent again |
+| `duplicate` | This sender already stored this `msgId` **for this device**; nothing was sent again |
 
 ### `delivered`
 
@@ -318,8 +318,14 @@ Grant patterns are `*`, an exact event (`chat.send`), or a prefix ending in `*`
   to reuse an id.
 - **Connection and user targets** are live fan-out. If no socket is reachable,
   the sender gets `recipient_unavailable`; nothing is queued.
-- **Idempotency:** `(authenticated sender, msgId)` is unique. Reusing an id
-  returns `duplicate` with the original `seq`.
+- **Idempotency:** `(target device, authenticated sender, msgId)` is unique.
+  Reusing an id for the same device returns `duplicate` with the original `seq`
+  and `deliveryId`. The same id sent to a different device is a separate
+  message and queues normally.
+- **Durability:** `queued` means committed to the server's database, which
+  survives a process crash. It does not survive host power loss or a kernel
+  panic: the WAL is not fsynced on every commit. See
+  [Architecture → Durability](architecture.md#durability).
 - **Expiry:** messages older than the TTL are not replayed. Acknowledged
   messages are retained for the configured retention window for idempotency, then
   pruned.

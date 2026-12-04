@@ -116,16 +116,22 @@ its owner's client connections with `to: { kind: "user", id }`.
 
 ## Delivery semantics
 
-- **Devices: at-least-once.** A stored message is replayed until the device
-  acknowledges it or it expires. Devices and SDKs deduplicate by the tuple
-  `(sender user, sender device, msgId)`, matching `(sender, msgId)` idempotency
-  on the server. Deduplicating by `msgId` alone would drop a second sender's
-  message.
+- **Devices: at-least-once across process crashes.** A stored message is
+  replayed until the device acknowledges it or it expires. Devices and SDKs
+  deduplicate by the tuple `(sender user, sender device, msgId)`, matching the
+  `(target device, sender, msgId)` idempotency key on the server. Deduplicating
+  by `msgId` alone would drop a second sender's message.
+  The promise has one hole, documented under
+  [Durability](#durability): a `queued` receipt survives a process crash but not
+  a host power loss or kernel panic.
 - **Connections and users: at-most-once.** These targets are live sockets; a
   failed send returns an error rather than queueing.
-- **Idempotency.** `(sender, msgId)` is unique. Re-sending the same id returns a
-  `duplicate` receipt and does not deliver again. Senders are identified by their
-  authenticated account or device; a peer cannot forge another sender's key.
+- **Idempotency.** `(target device, sender, msgId)` is unique, so the same id
+  can be sent to two devices and each queues independently. Re-sending the same
+  id to the same device returns a `duplicate` receipt carrying that device's
+  `seq` and `deliveryId`, and does not deliver again. Senders are identified by
+  their authenticated account or device; a peer cannot forge another sender's
+  key.
 - **Acknowledgement scope.** Devices ack a mailbox row by its per-device `seq`.
   That matters because two senders may reuse a `msgId`; acknowledging by id alone
   would clear both rows and lose one message.
@@ -154,7 +160,34 @@ tickets (short-lived, independent)
   expired pairing codes, tickets, and refresh tokens. Deleting old acked messages
   also bounds how long a `msgId` is remembered.
 - `PRAGMA user_version` records the schema revision. A binary refuses to open a
-  database written by a newer revision, rather than silently misreading it.
+  database written by a newer revision, rather than silently misreading it. An
+  older revision is upgraded in place by the numbered migration steps in
+  `crates/server/src/db.rs`, all inside one transaction together with the version
+  marker: a step that fails leaves the database untouched at its previous
+  version.
+
+## Durability
+
+The mailbox is committed to SQLite with `synchronous = NORMAL` under WAL. What
+that does and does not promise:
+
+- **Survives a process crash, a `kill -9`, or a container restart.** The write is
+  in the write-ahead log before the `queued` receipt is sent, and recovery on the
+  next start replays it.
+- **Does not survive host power loss or a kernel panic.** With `NORMAL`, commits
+  are not fsynced; a machine that loses power can roll back transactions the
+  sender was already told were queued. The window is bounded by how much WAL the
+  kernel has not flushed — typically milliseconds, but it is not zero.
+- **The relay never loses a message it already delivered to a live socket**, and
+  a device that acknowledged a row has already received it; the loss window is
+  the `queued` receipt for a message that was not yet sent to the device.
+
+If that window is unacceptable for a deployment, run the database on storage
+that honours `NORMAL` semantics (`O_DIRECT`-capable local disks behave better
+than network filesystems) and treat `AIRPORT_RETENTION_SECS` as the replay
+window. Raising the setting to `FULL` would fsync every commit and is a
+deliberate trade the project does not make by default: the relay is a message
+queue, not a ledger.
 
 ## Reconnect and takeover
 

@@ -23,8 +23,10 @@ specific job. That model is a useful reference and validates the Airport model:
 | No prompt/completion logging | Same policy, enforced for all payloads |
 
 Airport generalizes the job tunnel into a relaying service for any event, adds
-multi-account authorization (grants), durable at-least-once delivery, and
-optional end-to-end encryption that the relay cannot read.
+multi-account authorization (grants), at-least-once delivery that survives a
+server crash (but not a host power loss — see
+[Architecture → Durability](architecture.md#durability)), and optional
+end-to-end encryption that the relay cannot read.
 
 ## Integration requirements
 

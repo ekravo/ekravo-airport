@@ -81,12 +81,18 @@ pub struct AccessClaims {
     pub jti: String,
     pub iss: String,
     pub typ: String,
+    /// `users.token_epoch` at issue time. `logout` bumps the column, which
+    /// invalidates every token carrying an older value. A token minted before
+    /// this claim existed has no `epoch` and fails to deserialize, so it is
+    /// rejected rather than silently treated as epoch zero.
+    pub epoch: i64,
 }
 
 /// Mint an access token. Returns the token and its lifetime in seconds.
 pub fn issue_access_token(
     secret: &str,
     user_id: &str,
+    epoch: i64,
     ttl_secs: i64,
 ) -> Result<(String, i64), ApiError> {
     let issued_at = now_secs();
@@ -97,6 +103,7 @@ pub fn issue_access_token(
         jti: new_secret(12),
         iss: TOKEN_ISSUER.to_string(),
         typ: "access".to_string(),
+        epoch,
     };
     let token = encode(
         &Header::new(Algorithm::HS256),
@@ -150,12 +157,34 @@ mod tests {
     #[test]
     fn access_tokens_are_verified_and_typed() {
         let secret = "0123456789abcdef0123456789abcdef";
-        let (token, ttl) = issue_access_token(secret, "usr_1", 60).unwrap();
+        let (token, ttl) = issue_access_token(secret, "usr_1", 3, 60).unwrap();
         assert_eq!(ttl, 60);
         let claims = decode_access_token(secret, &token).unwrap();
         assert_eq!(claims.sub, "usr_1");
+        assert_eq!(claims.epoch, 3);
         assert_eq!(claims.iss, TOKEN_ISSUER);
         assert!(decode_access_token("another-secret-another-secret-1234", &token).is_err());
+    }
+
+    /// A token minted before `epoch` existed carries no epoch claim. Rejecting
+    /// it is deliberate: there is no safe value to assume.
+    #[test]
+    fn access_tokens_without_an_epoch_are_rejected() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let legacy = encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "sub": "usr_1",
+                "exp": now_secs() + 60,
+                "iat": now_secs(),
+                "jti": "legacy",
+                "iss": TOKEN_ISSUER,
+                "typ": "access",
+            }),
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        assert!(decode_access_token(secret, &legacy).is_err());
     }
 
     #[test]

@@ -11,6 +11,9 @@ pub struct UserRow {
     pub display_name: Option<String>,
     pub created_at: i64,
     pub disabled: i64,
+    /// Incremented by `logout`. Every access token carries the value it was
+    /// issued with, so a bump invalidates all of them at once.
+    pub token_epoch: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -264,18 +267,39 @@ pub async fn refresh_by_hash(
         .await
 }
 
-pub async fn revoke_refresh_token(
-    pool: &SqlitePool,
-    token_hash: &str,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
+/// End a session: revoke the refresh row and bump the account's token epoch.
+///
+/// Revoking the refresh token alone leaves the short-lived access token usable
+/// until it expires, which is exactly the window a shared machine needs closed.
+/// The epoch bump invalidates every access token outstanding for the account;
+/// a later login reads the new epoch and works normally. Both statements run in
+/// one transaction so a crash cannot leave the refresh row live with the epoch
+/// bumped. An unknown or already-revoked token is a no-op: logout stays
+/// idempotent and does not reveal whether the token existed.
+pub async fn revoke_session(pool: &SqlitePool, token_hash: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let user_id: Option<String> =
+        sqlx::query_scalar("SELECT user_id FROM refresh_tokens WHERE token_hash = ?")
+            .bind(token_hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(user_id) = user_id else {
+        tx.rollback().await?;
+        return Ok(());
+    };
+    sqlx::query(
         "UPDATE refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
     )
     .bind(now_secs())
     .bind(token_hash)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(result.rows_affected() > 0)
+    sqlx::query("UPDATE users SET token_epoch = token_epoch + 1 WHERE id = ?")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Atomically revoke the old refresh token and insert its replacement.
@@ -779,11 +803,16 @@ pub enum InsertOutcome {
     Duplicate(MessageRow),
 }
 
-/// Store a message exactly once per `(sender, msgId)`.
+/// Store a message exactly once per `(target device, sender, msgId)`.
 ///
 /// The transaction both reserves a per-device sequence number and enforces the
 /// mailbox cap. SQLite serializes writers, so `device_counters` cannot hand the
 /// same sequence to two messages.
+///
+/// The recipient is part of the idempotency key on purpose. Keyed on the sender
+/// alone, reusing one `msgId` for a second device answered `duplicate` for a
+/// message that was never queued there, carrying the first device's `seq` and
+/// `deliveryId`.
 ///
 /// `BEGIN IMMEDIATE` is deliberate. A deferred transaction reads the duplicate
 /// and mailbox-depth checks before writing; in WAL mode, if another connection
@@ -798,8 +827,10 @@ pub async fn insert_message(
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     if let Some(existing) = sqlx::query_as::<_, MessageRow>(
-        "SELECT * FROM messages WHERE sender_key = ? AND msg_id = ?",
+        "SELECT * FROM messages
+         WHERE target_device_id = ? AND sender_key = ? AND msg_id = ?",
     )
+    .bind(new.target_device_id)
     .bind(new.sender_key)
     .bind(new.msg_id)
     .fetch_optional(&mut *tx)
@@ -861,15 +892,17 @@ pub async fn insert_message(
     .execute(&mut *tx)
     .await
     {
-        // Two concurrent submissions from the same sender can both pass the
-        // SELECT above. The unique index decides which one wins; the loser
-        // returns the winner's row instead of a 500.
+        // Two concurrent submissions from the same sender to the same device
+        // can both pass the SELECT above. The unique index decides which one
+        // wins; the loser returns the winner's row instead of a 500.
         let duplicate = is_unique_violation(&error);
         tx.rollback().await?;
         if duplicate {
             if let Some(existing) = sqlx::query_as::<_, MessageRow>(
-                "SELECT * FROM messages WHERE sender_key = ? AND msg_id = ?",
+                "SELECT * FROM messages
+                 WHERE target_device_id = ? AND sender_key = ? AND msg_id = ?",
             )
+            .bind(new.target_device_id)
             .bind(new.sender_key)
             .bind(new.msg_id)
             .fetch_optional(pool)

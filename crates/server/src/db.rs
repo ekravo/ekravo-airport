@@ -67,36 +67,98 @@ fn create_parent_directory(url: &str) -> anyhow::Result<()> {
 }
 
 /// Current schema revision, recorded in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
-/// Schema for a fresh install. Statements are idempotent so startup can run this
-/// every time. The version marker refuses to let an older binary open a database
-/// written by a newer one, which would otherwise corrupt data in confusing ways.
+/// Bring the database up to `SCHEMA_VERSION`.
+///
+/// `CREATE TABLE IF NOT EXISTS` does not change a table that already exists, so
+/// applying the baseline schema to an older database silently skips every new
+/// column and constraint while still recording the new version. Instead, the
+/// version actually stored in `user_version` selects which migration steps run.
+/// A fresh database runs the baseline and then every step, which keeps a fresh
+/// install byte-identical to an upgraded one.
+///
+/// Everything runs inside one `BEGIN IMMEDIATE` transaction, including the
+/// `user_version` write, so a failure part-way through leaves neither a
+/// half-migrated schema nor a bumped version. A database written by a newer
+/// build is refused rather than silently misread.
 pub async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
-    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-        .fetch_one(pool)
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("could not start the Airport schema transaction")?;
+
+    let stored: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&mut *tx)
         .await
         .context("could not read the Airport schema version")?;
-    if version > SCHEMA_VERSION {
+    if stored > SCHEMA_VERSION {
+        tx.rollback().await.ok();
         anyhow::bail!(
-            "database schema version {version} is newer than this build supports \
+            "database schema version {stored} is newer than this build supports \
              ({SCHEMA_VERSION}); upgrade Airport before starting it"
         );
     }
-    sqlx::raw_sql(SCHEMA)
-        .execute(pool)
-        .await
-        .context("could not apply the Airport schema")?;
-    if version < SCHEMA_VERSION {
-        sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
-            .execute(pool)
-            .await
-            .context("could not record the Airport schema version")?;
+
+    let version = if stored == 0 && baseline_tables_exist(&mut tx).await? {
+        // A database created before the version marker existed holds the
+        // baseline tables but reports version 0. Treat it as version 1 instead
+        // of as a fresh install, which would skip the migration steps.
+        1
+    } else {
+        stored
+    };
+
+    if version == SCHEMA_VERSION {
+        tx.rollback().await.ok();
+        return Ok(());
     }
+
+    sqlx::raw_sql(BASELINE)
+        .execute(&mut *tx)
+        .await
+        .context("could not apply the Airport baseline schema")?;
+
+    for (target, step) in MIGRATIONS {
+        if *target > version {
+            sqlx::raw_sql(step)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| {
+                    format!("could not migrate the Airport schema to version {target}")
+                })?;
+        }
+    }
+
+    sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+        .execute(&mut *tx)
+        .await
+        .context("could not record the Airport schema version")?;
+    tx.commit()
+        .await
+        .context("could not commit the Airport schema transaction")?;
     Ok(())
 }
 
-const SCHEMA: &str = r#"
+/// Whether the baseline schema is already present. Used only to recognise a
+/// database that predates the `user_version` marker.
+async fn baseline_tables_exist(tx: &mut sqlx::SqliteConnection) -> anyhow::Result<bool> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .context("could not inspect the Airport schema")?;
+    Ok(tables > 0)
+}
+
+/// Ordered schema steps. Each entry takes a database at `target - 1` to
+/// `target`; the loop skips steps the database has already run.
+const MIGRATIONS: &[(i64, &str)] = &[(2, MIGRATION_V2)];
+
+/// Schema version 1: the original table set. Statements are idempotent, so this
+/// runs on every migration and adds anything a v1 database is missing.
+const BASELINE: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
     id            TEXT PRIMARY KEY,
     email         TEXT NOT NULL UNIQUE,
@@ -208,6 +270,65 @@ CREATE INDEX IF NOT EXISTS messages_pending
 CREATE INDEX IF NOT EXISTS messages_retention ON messages(created_at);
 "#;
 
+/// Schema version 2.
+///
+/// The mailbox idempotency key becomes `(target_device_id, sender_key, msg_id)`:
+/// scoping it to the sender alone made a reused `msgId` answer `duplicate` for a
+/// recipient that never received anything, with the first device's `seq` and
+/// `deliveryId` in the receipt. SQLite cannot drop or add a table constraint, so
+/// `messages` is rebuilt with the same columns and its rows copied verbatim;
+/// nothing else in the schema references `messages`, so the drop is safe. The
+/// old `UNIQUE(sender_key, msg_id)` autoindex disappears with the old table.
+///
+/// `users.token_epoch` lets `logout` invalidate every access token already
+/// issued to the account: the claim is compared against this column on every
+/// authenticated request.
+const MIGRATION_V2: &str = r#"
+CREATE TABLE messages_v2 (
+    id                   TEXT PRIMARY KEY,
+    target_device_id     TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    seq                  INTEGER NOT NULL,
+    sender_key           TEXT NOT NULL,
+    sender_user_id       TEXT NOT NULL,
+    sender_device_id     TEXT,
+    sender_connection_id TEXT,
+    sender_public_key    TEXT,
+    msg_id               TEXT NOT NULL,
+    event                TEXT NOT NULL,
+    content_type         TEXT NOT NULL,
+    payload              TEXT NOT NULL,
+    enc                  TEXT,
+    reply_to             TEXT,
+    created_at           INTEGER NOT NULL,
+    expires_at           INTEGER,
+    delivered_at         INTEGER,
+    acked_at             INTEGER,
+    UNIQUE(target_device_id, seq)
+);
+
+INSERT INTO messages_v2 (
+    id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
+    sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
+    enc, reply_to, created_at, expires_at, delivered_at, acked_at
+)
+SELECT
+    id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
+    sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
+    enc, reply_to, created_at, expires_at, delivered_at, acked_at
+FROM messages;
+
+DROP TABLE messages;
+ALTER TABLE messages_v2 RENAME TO messages;
+
+CREATE INDEX IF NOT EXISTS messages_pending
+    ON messages(target_device_id, seq) WHERE acked_at IS NULL;
+CREATE INDEX IF NOT EXISTS messages_retention ON messages(created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_idempotency
+    ON messages(target_device_id, sender_key, msg_id);
+
+ALTER TABLE users ADD COLUMN token_epoch INTEGER NOT NULL DEFAULT 0;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,12 +406,217 @@ mod tests {
 
         let indexes: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
-             ('grants_owner', 'refresh_tokens_expiry', 'pairing_codes_expiry')",
+             ('grants_owner', 'refresh_tokens_expiry', 'pairing_codes_expiry',
+              'messages_idempotency')",
         )
         .fetch_all(&pool)
         .await
         .expect("indexes");
-        assert_eq!(indexes.len(), 3, "missing indexes: {indexes:?}");
+        assert_eq!(indexes.len(), 4, "missing indexes: {indexes:?}");
+    }
+
+    async fn version_of(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(pool)
+            .await
+            .expect("schema version")
+    }
+
+    async fn columns_of(pool: &SqlitePool, table: &str) -> Vec<String> {
+        let rows: Vec<(i64, String, String, i64, Option<String>, i64)> =
+            sqlx::query_as(&format!("PRAGMA table_info({table})"))
+                .fetch_all(pool)
+                .await
+                .expect("table info");
+        rows.into_iter().map(|row| row.1).collect()
+    }
+
+    /// A database exactly as the version 1 binary left it: the baseline schema
+    /// with the version marker set.
+    async fn version_one_pool() -> SqlitePool {
+        let pool = memory_pool().await;
+        sqlx::raw_sql(BASELINE)
+            .execute(&pool)
+            .await
+            .expect("baseline schema");
+        sqlx::query("PRAGMA user_version = 1")
+            .execute(&pool)
+            .await
+            .expect("version marker");
+        pool
+    }
+
+    /// Seed one account and two devices, and one queued message for the first.
+    async fn seed_version_one(pool: &SqlitePool) {
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, created_at)
+             VALUES ('usr_1', 'kept@example.com', 'hash', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("user");
+        for device in ["dev_1", "dev_2"] {
+            sqlx::query(
+                "INSERT INTO devices
+                 (id, user_id, name, credential_hash, credential_prefix, created_at)
+                 VALUES (?, 'usr_1', ?, ?, ?, 1)",
+            )
+            .bind(device)
+            .bind(device)
+            .bind(format!("hash-{device}"))
+            .bind(format!("prefix-{device}"))
+            .execute(pool)
+            .await
+            .expect("device");
+        }
+        sqlx::query(
+            "INSERT INTO messages
+             (id, target_device_id, seq, sender_key, sender_user_id, msg_id,
+              event, content_type, payload, created_at)
+             VALUES ('msg_1', 'dev_1', 1, 'user:usr_1', 'usr_1', 'shared',
+                     'chat.send', 'text', '{}', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("message");
+    }
+
+    /// The second half of the version 2 idempotency key: the same `msgId` from
+    /// the same sender to a different device.
+    async fn insert_second_recipient(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO messages
+             (id, target_device_id, seq, sender_key, sender_user_id, msg_id,
+              event, content_type, payload, created_at)
+             VALUES ('msg_2', 'dev_2', 1, 'user:usr_1', 'usr_1', 'shared',
+                     'chat.send', 'text', '{}', 1)",
+        )
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_fresh_database_reaches_the_latest_version() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.expect("schema");
+
+        assert_eq!(version_of(&pool).await, SCHEMA_VERSION);
+        assert!(
+            columns_of(&pool, "users")
+                .await
+                .contains(&"token_epoch".to_string()),
+            "a fresh database must have the token epoch column"
+        );
+        let indexes: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .fetch_all(&pool)
+                .await
+                .expect("indexes");
+        assert!(indexes.contains(&"messages_idempotency".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_version_one_database_upgrades_in_place_and_keeps_its_rows() {
+        let pool = version_one_pool().await;
+        seed_version_one(&pool).await;
+
+        // Version 1 refuses the second recipient: the key ignored it.
+        assert!(
+            insert_second_recipient(&pool).await.is_err(),
+            "the v1 schema must reject a reused msgId for another device"
+        );
+        assert!(!columns_of(&pool, "users")
+            .await
+            .contains(&"token_epoch".to_string()));
+
+        migrate(&pool).await.expect("upgrade");
+
+        assert_eq!(version_of(&pool).await, SCHEMA_VERSION);
+        let (id, device, seq, msg_id): (String, String, i64, String) = sqlx::query_as(
+            "SELECT id, target_device_id, seq, msg_id FROM messages WHERE id = 'msg_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the queued message must survive the upgrade");
+        assert_eq!(
+            (id.as_str(), device.as_str(), seq, msg_id.as_str()),
+            ("msg_1", "dev_1", 1, "shared")
+        );
+
+        let epoch: i64 = sqlx::query_scalar("SELECT token_epoch FROM users WHERE id = 'usr_1'")
+            .fetch_one(&pool)
+            .await
+            .expect("the existing account gets the default epoch");
+        assert_eq!(epoch, 0);
+
+        insert_second_recipient(&pool)
+            .await
+            .expect("the same msgId must queue for a second device after the upgrade");
+
+        // The rebuilt table still enforces one sequence per device.
+        assert!(
+            sqlx::query(
+                "INSERT INTO messages
+                 (id, target_device_id, seq, sender_key, sender_user_id, msg_id,
+                  event, content_type, payload, created_at)
+                 VALUES ('msg_3', 'dev_1', 1, 'user:usr_1', 'usr_1', 'other',
+                         'chat.send', 'text', '{}', 1)",
+            )
+            .execute(&pool)
+            .await
+            .is_err(),
+            "duplicate sequence numbers must still be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newer_database_is_refused() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.expect("schema");
+        sqlx::query(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1))
+            .execute(&pool)
+            .await
+            .expect("newer marker");
+
+        let error = migrate(&pool)
+            .await
+            .expect_err("a newer database must be refused");
+        assert!(
+            error.to_string().contains("newer"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(version_of(&pool).await, SCHEMA_VERSION + 1);
+    }
+
+    /// A step that fails half-way must roll the whole migration back, including
+    /// the version marker, so the database is still a usable version 1 and the
+    /// next start retries instead of running against a half-migrated schema.
+    #[tokio::test]
+    async fn a_failed_migration_leaves_no_partial_state() {
+        let pool = version_one_pool().await;
+        seed_version_one(&pool).await;
+        // The version 2 step rebuilds `messages` through this staging table, so
+        // an existing one makes the step fail after the baseline has run.
+        sqlx::query("CREATE TABLE messages_v2 (id TEXT)")
+            .execute(&pool)
+            .await
+            .expect("conflicting table");
+
+        migrate(&pool).await.expect_err("the migration must fail");
+
+        assert_eq!(version_of(&pool).await, 1, "the version must not be bumped");
+        assert!(
+            !columns_of(&pool, "users")
+                .await
+                .contains(&"token_epoch".to_string()),
+            "a failed migration must not add columns"
+        );
+        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&pool)
+            .await
+            .expect("messages");
+        assert_eq!(messages, 1, "the mailbox must be untouched");
     }
 
     /// Shutdown checkpoints the WAL so the next start does not recover a large

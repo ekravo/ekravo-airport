@@ -327,6 +327,71 @@ async fn auth_requires_credentials_and_refresh_tokens_rotate() {
 }
 
 #[tokio::test]
+async fn logout_invalidates_every_access_token_for_that_account() {
+    let server = spawn().await;
+    let (access, refresh) = register_session(&server, "leaver@example.com").await;
+    let (bystander, _) = register(&server, "bystander@example.com").await;
+
+    assert_eq!(get(&server, "/api/v1/me", Some(&access)).await.0, 200);
+
+    let (status, _) = post(
+        &server,
+        "/api/v1/auth/logout",
+        json!({ "refreshToken": refresh }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    // Signing out on a shared machine must cut access off immediately, not when
+    // the access token happens to expire.
+    let (status, body) = get(&server, "/api/v1/me", Some(&access)).await;
+    assert_eq!(
+        status, 401,
+        "the access token must die with the session: {body}"
+    );
+
+    // The epoch is per account, so nobody else is signed out.
+    assert_eq!(
+        get(&server, "/api/v1/me", Some(&bystander)).await.0,
+        200,
+        "another account's token must keep working"
+    );
+
+    // The revoked refresh token is dead too.
+    let (status, _) = post(
+        &server,
+        "/api/v1/auth/refresh",
+        json!({ "refreshToken": refresh }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // A fresh login reads the bumped epoch, so logout is not a lockout.
+    let (status, login) = post(
+        &server,
+        "/api/v1/auth/login",
+        json!({ "email": "leaver@example.com", "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "signing in again must work: {login}");
+    let fresh = login["accessToken"].as_str().expect("access token");
+    assert_eq!(get(&server, "/api/v1/me", Some(fresh)).await.0, 200);
+
+    // A second logout, this time of an already-revoked session, is a no-op.
+    let (status, _) = post(
+        &server,
+        "/api/v1/auth/logout",
+        json!({ "refreshToken": refresh }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+}
+
+#[tokio::test]
 async fn pairing_codes_are_single_use_and_credentials_rotate() {
     let server = spawn().await;
     let (access, _) = register(&server, "owner@example.com").await;
@@ -540,6 +605,53 @@ async fn duplicate_msg_ids_are_stored_and_delivered_once() {
             .is_err(),
         "a duplicate must not produce a second delivery"
     );
+}
+
+#[tokio::test]
+async fn the_same_msg_id_queues_for_a_second_device() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "fanout@example.com").await;
+    let (first_device, _) = pair_device(&server, &access, "First").await;
+    let (second_device, second_credential) = pair_device(&server, &access, "Second").await;
+
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+
+    send_frame(
+        &mut client,
+        message(&first_device, "shared-id", "chat.send", r#"{"n":1}"#),
+    )
+    .await;
+    let first = read_type(&mut client, "ack").await;
+    send_frame(
+        &mut client,
+        message(&second_device, "shared-id", "chat.send", r#"{"n":2}"#),
+    )
+    .await;
+    let second = read_type(&mut client, "ack").await;
+
+    // The idempotency key includes the recipient, so reusing one msgId for a
+    // second device queues instead of answering with the first device's row.
+    assert_eq!(first["status"], "queued", "first: {first}");
+    assert_eq!(
+        second["status"], "queued",
+        "a reused msgId must queue for a second device: {second}"
+    );
+    assert_eq!(first["seq"], 1);
+    assert_eq!(second["seq"], 1, "each device has its own sequence counter");
+    assert_ne!(
+        first["deliveryId"], second["deliveryId"],
+        "the receipt must describe the row that was actually queued"
+    );
+
+    let device_ticket = ticket(&server, &second_credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+    let delivered = read_type(&mut device, "msg").await;
+    assert_eq!(delivered["msgId"], "shared-id");
+    assert_eq!(delivered["payload"], r#"{"n":2}"#);
+    assert_eq!(delivered["deliveryId"], second["deliveryId"]);
 }
 
 #[tokio::test]
@@ -1692,12 +1804,14 @@ async fn logout_revokes_its_session_and_leaves_others_alone() {
     .await;
     assert_eq!(status, 401, "a logged-out refresh token must be rejected");
 
-    // Logout does not revoke the access token: it keeps working until expiry.
-    // This is a deliberate, pinned contract, not an accident.
+    // Logout also invalidates the access token, so signing out of a shared
+    // machine cuts access off immediately instead of leaving a 15-minute
+    // window. The epoch is per account, so this covers every session of the
+    // user while other accounts are untouched.
     let (status, body) = get(&server, "/api/v1/me", Some(&access)).await;
     assert_eq!(
-        status, 200,
-        "the access token must still work until it expires: {body}"
+        status, 401,
+        "a logged-out access token must be rejected: {body}"
     );
 }
 
