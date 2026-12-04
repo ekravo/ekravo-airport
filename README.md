@@ -14,7 +14,7 @@ who may reach which device and delivers it. Replies travel back on the same
 socket. End-to-end encryption is optional, for devices that want to send
 ciphertext the relay cannot read.
 
-The constraint is deliberate: one Rust binary, one SQLite file, one node. The
+The constraint is deliberate: one Rust binary, one SQLite file, one server node. The
 live connection registry is in memory, so there is no second instance to join it
 (see [Architecture → Scaling](docs/architecture.md#scaling)). Delivery is
 at-least-once across server crashes, so a device can see the same `msgId` twice
@@ -22,7 +22,7 @@ and has to deduplicate; an acknowledged message can still be lost if the host
 loses power (see [Architecture → Durability](docs/architecture.md#durability)).
 Airport is MIT licensed and never requires an Ekravo account.
 
-```
+```text
  browser / website ──HTTPS──▶ ┌──────────────────┐ ◀──WSS── desktop app
                               │  Ekravo Airport  │
                               │  auth · routing  │
@@ -42,99 +42,22 @@ Airport is MIT licensed and never requires an Ekravo account.
 
 ## Quick start
 
-Requirements: Rust 1.89+. Node 20+ only if you want the TypeScript SDK.
-
-1. Clone, copy the environment file, and write a generated secret into it:
-
-   ```bash
-   git clone https://github.com/ekravo/ekravo-airport.git
-   cd ekravo-airport
-   cp .env.example .env
-   sed -i.bak "s|^AIRPORT_JWT_SECRET=.*|AIRPORT_JWT_SECRET=$(openssl rand -base64 48)|" .env
-   ```
-
-2. Start the server. It binds `127.0.0.1:8787` by default, so a plaintext
-   instance is not reachable from the network; set
-   `AIRPORT_BIND_ADDR=0.0.0.0:8787` to listen on every interface (as the
-   container images do):
-
-   ```bash
-   cargo run -p airport-server
-   curl -s http://127.0.0.1:8787/healthz
-   ```
-
-3. Create the first account. This works even when registration is closed, so a
-   fresh instance is never locked out:
-
-   ```bash
-   curl -s http://127.0.0.1:8787/api/v1/auth/register \
-     -H 'content-type: application/json' \
-     -d '{"email":"you@example.com","password":"correct horse battery","displayName":"You"}'
-   ```
-
-For a local-only instance set `AIRPORT_BIND_ADDR=127.0.0.1:8787` in `.env`;
-otherwise put a firewall and a TLS proxy in front of the public interface.
-
-Next, take `accessToken` from the registration response, mint a one-time pairing
-code, and hand it to the reference client:
-
-```bash
-TOKEN='<accessToken>'   # from the registration response above
-CODE=$(curl -s http://127.0.0.1:8787/api/v1/devices/pairing \
-  -H "authorization: Bearer $TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"name":"Laptop"}' | jq -r .code)
-
-cargo run -p airport-device -- pair --code "$CODE" --name "Laptop"
-cargo run -p airport-device -- run
-```
-
-Then send it a message with the SDK. The reference device answers `echo` with
-`echo.reply` on the connection that asked:
-
-```bash
-(cd packages/sdk && npm ci && npm run build)
-
-AIRPORT_EMAIL=you@example.com \
-AIRPORT_PASSWORD='correct horse battery' \
-node examples/node-echo.mjs
-```
+`cp .env.example .env`, set `AIRPORT_JWT_SECRET`, then `cargo run -p airport-server`.
+The full walkthrough — first account, pairing a device, sending a message — is in
+[QUICKSTART.md](QUICKSTART.md).
 
 ## Docker
 
-```bash
-cp .env.example .env                      # set AIRPORT_JWT_SECRET
-docker compose -p airport up -d --build
-docker inspect --format '{{.State.Health.Status}}' airport-airport-1
-```
-
-Or without Compose:
-
-```bash
-docker build -t ekravo-airport:0.1.0 .
-docker run -d --name airport \
-  --restart unless-stopped \
-  -p 127.0.0.1:8787:8787 \
-  -v airport-data:/var/lib/airport \
-  --env-file .env \
-  ekravo-airport:0.1.0
-```
-
-The container runs as an unprivileged user and keeps SQLite in the `airport-data`
-volume, so paired devices and queued messages survive `docker restart`.
-`docker-compose.yml` also drops all capabilities and mounts the root filesystem
-read-only, and publishes on `127.0.0.1` only; change the mapping to `"8787:8787"`
-once the plaintext port is safe to expose.
-
-Airport can terminate TLS itself; the CA, certificate, env file, and
-`docker-compose.tls.yml` stack are in
-[Self-hosting → Docker with in-process TLS](docs/self-hosting.md#docker-with-in-process-tls).
+Container start commands, the two-port model (8787 inside, 8443 mapped for TLS), and
+the TLS stack are in [QUICKSTART.md](QUICKSTART.md#docker) and
+[Self-hosting](docs/self-hosting.md#docker).
 
 ## How routing works
 
 - A device can always be reached by its owner.
-- Another account can reach it only through a grant the owner created. Grants are
-  revocable and can be limited to event patterns such as `chat.*`.
+- Another account can reach it only through a grant the owner created: a per-device
+  permission that names the events it exposes (for example `chat.*`) and can be
+  revoked at any time. The allowed events are required, not optional.
 - A device may reply on the connection that sent a request, or to another
   connection belonging to its owner or to a grantee.
 - A client may broadcast only to its own account's connections.
@@ -145,9 +68,20 @@ Airport can terminate TLS itself; the CA, certificate, env file, and
 Every setting is an environment variable documented in [`.env.example`](.env.example).
 The server reads `.env` from the working directory, or the path in `AIRPORT_ENV_FILE`
 when set; real environment variables win over the file. `AIRPORT_JWT_SECRET` is
-required, at least 32 characters, and nothing else is mandatory.
+required, at least 32 characters, must not be the development secret published in
+this repository, and nothing else is mandatory.
+
+The binary binds `127.0.0.1:8787` by default, so a plaintext instance is not
+reachable from the network. `.env.example` leaves `AIRPORT_BIND_ADDR` commented
+out, so the compiled default applies; uncomment it and set `0.0.0.0:8787` only
+behind a TLS proxy or in-process TLS. Put a firewall in front of anything that is
+not loopback. [QUICKSTART.md](QUICKSTART.md#2-pin-the-bind-address) covers the
+edit.
 
 ## Docs
+
+Start with [QUICKSTART.md](QUICKSTART.md); the [docs index](docs/README.md) lists every
+page and who it is for.
 
 - [Architecture](docs/architecture.md): components, data flow, persistence, limits
 - [Protocol](docs/protocol.md): every frame, acknowledgements, delivery semantics
@@ -188,8 +122,10 @@ SQLite binding is in [Security → Pinned SQLite binding](docs/security.md#pinne
 
 Version 0.1.0 is a complete single-node relay, with three limits worth knowing.
 
-- A restart disconnects every socket; devices reconnect and receive unacknowledged messages.
-- Horizontal scaling is not implemented: instances would need a shared registry and sticky routing.
+- A restart disconnects every socket; devices reconnect and receive unacknowledged
+  messages.
+- Horizontal scaling is not implemented: deployments would need a shared registry and
+  sticky routing.
 - Airport is transport, not an application protocol. It has no shell or filesystem surface.
 
 ## Contributing
