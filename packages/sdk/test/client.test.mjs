@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { AirportClient } from "../dist/index.js";
+import { AirportClient, generateIdentity, seal } from "../dist/index.js";
 
 class FakeWebSocket {
   static instances = [];
@@ -384,3 +384,203 @@ for (const ticketUrl of [
     connection.close();
   });
 }
+
+const encoder = new TextEncoder();
+
+/**
+ * A frame sealed to somebody else's key: the header and the ciphertext are
+ * well formed, so `open()` fails on the tag instead of on a shape check. That
+ * is exactly what an undecryptable delivery looks like in the wild.
+ */
+function undecryptableFrame(overrides = {}) {
+  const msgId = overrides.msgId ?? "msg_enc";
+  const event = overrides.event ?? "echo";
+  const stranger = generateIdentity();
+  const sealed = seal(stranger.publicKey, encoder.encode("lost"), msgId, event);
+  return msgFrame({
+    msgId,
+    event,
+    payload: sealed.payload,
+    contentType: "binary",
+    enc: sealed.enc,
+    ...overrides,
+  });
+}
+
+/** A frame the client under test can actually open. */
+function encryptedFrame(client, msgId = "msg_enc", event = "echo", text = "hello") {
+  const sealed = seal(client.publicKey, encoder.encode(text), msgId, event);
+  return msgFrame({
+    msgId,
+    event,
+    payload: sealed.payload,
+    contentType: "binary",
+    enc: sealed.enc,
+  });
+}
+
+function acks(socket) {
+  return socket.sent.filter((frame) => frame.type === "ack");
+}
+
+test("an undecryptable frame emits decrypt_failed and is not acked", async () => {
+  const { connection, socket } = await openConnection();
+  const errors = [];
+  const messages = [];
+  connection.on("error", (error) => errors.push(error));
+  connection.on("message", (message) => messages.push(message));
+
+  const sentBefore = socket.sent.length;
+  socket.receive(undecryptableFrame());
+
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, "decrypt_failed");
+  assert.equal(errors[0].msgId, "msg_enc");
+  assert.deepEqual(messages, [], "an undecryptable frame is never emitted as a message");
+  assert.deepEqual(acks(socket), [], "nothing may be acked");
+  assert.equal(socket.sent.length, sentBefore, "no frame at all may be sent");
+});
+
+test("the same undecryptable frame delivered twice still emits decrypt_failed and is not acked", async () => {
+  const { connection, socket } = await openConnection();
+  const errors = [];
+  connection.on("error", (error) => errors.push(error));
+
+  // The server redelivers because the first delivery was never acked. Before
+  // the fix the id was recorded before the decode attempt, so this redelivery
+  // hit the dedupe branch, was acked, and the message was lost for good.
+  const frame = undecryptableFrame();
+  socket.receive(frame);
+  socket.receive(frame);
+
+  assert.equal(errors.length, 2, "both deliveries are reported");
+  assert.deepEqual(
+    errors.map((error) => error.code),
+    ["decrypt_failed", "decrypt_failed"],
+  );
+  assert.deepEqual(acks(socket), [], "an unreadable frame must never be acked");
+});
+
+test("a later valid frame with the same msgId is emitted and acked", async () => {
+  const { client, connection, socket } = await openConnection();
+  const errors = [];
+  const messages = [];
+  connection.on("error", (error) => errors.push(error));
+  connection.on("message", (message) => messages.push(message));
+
+  // The id of the failed delivery must not be poisoned: a redelivery that the
+  // client can now read still reaches the application.
+  socket.receive(undecryptableFrame());
+  assert.equal(errors.length, 1);
+  assert.deepEqual(acks(socket), []);
+
+  socket.receive(encryptedFrame(client));
+
+  assert.equal(messages.length, 1, "the valid delivery is emitted");
+  assert.equal(messages[0].msgId, "msg_enc");
+  assert.equal(messages[0].data, "hello");
+  assert.equal(messages[0].encrypted, true);
+  assert.deepEqual(
+    acks(socket).map((frame) => frame.msgId),
+    ["msg_enc"],
+  );
+
+  // And once it decoded, a replay of the same id is deduped but re-acked.
+  socket.receive(encryptedFrame(client));
+  assert.equal(messages.length, 1, "a decoded id is deduped");
+  assert.deepEqual(
+    acks(socket).map((frame) => frame.msgId),
+    ["msg_enc", "msg_enc"],
+  );
+});
+
+test("an unexpected close backs off, caps the delay, and fetches a fresh ticket per attempt", async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realRandom = Math.random;
+  const before = FakeWebSocket.instances.length;
+  const delays = [];
+  let ticketCalls = 0;
+
+  // Deterministic jitter: the client adds up to 250 ms of random spread on top
+  // of the exponential delay.
+  Math.random = () => 0;
+  // Run reconnect timers immediately instead of waiting for them, but record
+  // the delay the client asked for. Anything at or above one second is the
+  // connect timeout, which is left alone.
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    if (delay < 1000) {
+      delays.push(delay);
+      return realSetTimeout(fn, 0, ...args);
+    }
+    return realSetTimeout(fn, delay, ...args);
+  };
+
+  const wait = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
+  const socketAt = async (index) => {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const socket = FakeWebSocket.instances[index];
+      if (socket) return socket;
+      await wait(1);
+    }
+    throw new Error(`no socket was opened at index ${index}`);
+  };
+
+  let client;
+  let connection;
+  try {
+    client = new AirportClient({
+      baseUrl: "http://airport.test",
+      fetch: async () => {
+        ticketCalls += 1;
+        const ticket = `ticket-${ticketCalls}`;
+        return response({
+          ticket,
+          kind: "client",
+          expiresAt: "2026-01-01T00:01:30Z",
+          path: `/v1/connect?ticket=${ticket}`,
+          url: `ws://airport.test/v1/connect?ticket=${ticket}`,
+        });
+      },
+      WebSocket: FakeWebSocket,
+    });
+    client.setTokens("access-1");
+
+    connection = client.connect({
+      autoReconnect: true,
+      reconnectMinMs: 10,
+      reconnectMaxMs: 40,
+    });
+    const errors = [];
+    connection.on("error", (error) => errors.push(error));
+
+    const first = await socketAt(before);
+    first.open();
+    first.receive(welcomeFrame());
+    await connection.ready;
+    assert.equal(ticketCalls, 1);
+
+    // Four unexpected closes: the delay doubles each time until it hits
+    // `reconnectMaxMs`, and every attempt asks for its own single-use ticket.
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const socket = FakeWebSocket.instances[before + attempt - 1];
+      socket.close();
+      const next = await socketAt(before + attempt);
+      assert.equal(ticketCalls, attempt + 1, `attempt ${attempt} fetched a fresh ticket`);
+      assert.equal(next.url, `ws://airport.test/v1/connect?ticket=ticket-${attempt + 1}`);
+      next.open();
+    }
+
+    assert.deepEqual(delays, [10, 20, 40, 40], "doubles, then holds at the cap");
+    assert.equal(connection.attempts, 4);
+    assert.equal(errors.length, 0, "a reconnect is not an error");
+    assert.equal(
+      new Set(FakeWebSocket.instances.slice(before).map((socket) => socket.url)).size,
+      5,
+      "no two attempts reuse a ticket",
+    );
+  } finally {
+    Math.random = realRandom;
+    globalThis.setTimeout = realSetTimeout;
+    connection?.close();
+  }
+});

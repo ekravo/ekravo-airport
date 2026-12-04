@@ -556,20 +556,15 @@ export class AirportConnection {
       if (this.options.autoAck !== false) this.ack(frame.msgId, frame.seq);
       return;
     }
-    // Bounded so a long-lived session cannot grow without limit. Evict the
-    // oldest id only: clearing the whole set would re-deliver a replay that
-    // arrives right after the wipe.
-    if (this.seen.size >= 4096) {
-      const oldest = this.seen.values().next().value;
-      if (oldest !== undefined) this.seen.delete(oldest);
-    }
-    this.seen.add(dedupeKey);
-
     let decoded: DecodedMessage;
     try {
       decoded = this.decode(frame);
     } catch (error) {
-      // Not acked: the server has to redeliver what this client could not read.
+      // Not acked, and deliberately not remembered either: the server has to
+      // redeliver what this client could not read. Remembering the id here
+      // would make that redelivery hit the dedupe branch above, where it is
+      // acked and dropped without ever reaching the application.
+      this.seen.delete(dedupeKey);
       this.emit(
         "error",
         new AirportSocketError(
@@ -580,6 +575,17 @@ export class AirportConnection {
       );
       return;
     }
+
+    // The id is only remembered once the frame decoded, so an undecryptable
+    // frame stays eligible for redelivery.
+    // Bounded so a long-lived session cannot grow without limit. Evict the
+    // oldest id only: clearing the whole set would re-deliver a replay that
+    // arrives right after the wipe.
+    if (this.seen.size >= 4096) {
+      const oldest = this.seen.values().next().value;
+      if (oldest !== undefined) this.seen.delete(oldest);
+    }
+    this.seen.add(dedupeKey);
 
     // Only a message that decoded is acknowledged as delivered.
     if (this.options.autoAck !== false) this.ack(frame.msgId, frame.seq);
