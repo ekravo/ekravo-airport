@@ -33,16 +33,19 @@ pub mod ws;
 ///
 /// `X-Forwarded-For` is honored only when `AIRPORT_TRUST_PROXY=true`, because
 /// otherwise any caller could choose its own bucket by spoofing the header.
+/// A proxy *appends* the peer it saw, so only the rightmost entry is written by
+/// the nearest trusted hop; everything to its left is whatever the client sent
+/// and is therefore attacker-chosen. The value must also parse as an IP address,
+/// so an arbitrary string cannot become a bucket key.
 pub fn client_ip(headers: &axum::http::HeaderMap, addr: SocketAddr, trust_proxy: bool) -> String {
     if trust_proxy {
         if let Some(value) = headers
             .get("x-forwarded-for")
             .and_then(|value| value.to_str().ok())
         {
-            if let Some(first) = value.split(',').next() {
-                let candidate = first.trim();
-                if !candidate.is_empty() && candidate.len() <= 64 {
-                    return candidate.to_string();
+            if let Some(last) = value.rsplit(',').next() {
+                if let Ok(ip) = last.trim().parse::<std::net::IpAddr>() {
+                    return ip.to_string();
                 }
             }
         }
@@ -196,6 +199,40 @@ async fn method_not_allowed() -> ApiError {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn forwarded_for_is_keyed_on_the_rightmost_hop() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4242));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 2.2.2.2"),
+        );
+
+        // Only the entry the nearest proxy appended is trustworthy.
+        assert_eq!(client_ip(&headers, addr, true), "2.2.2.2");
+        // Without a trusted proxy the header is ignored entirely.
+        assert_eq!(client_ip(&headers, addr, false), "127.0.0.1");
+    }
+
+    #[test]
+    fn a_forwarded_for_that_is_not_an_ip_falls_back_to_the_peer() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4242));
+        let mut headers = axum::http::HeaderMap::new();
+
+        for value in ["not-an-ip", "1.1.1.1, not-an-ip", ""] {
+            headers.insert("x-forwarded-for", HeaderValue::from_static(value));
+            assert_eq!(
+                client_ip(&headers, addr, true),
+                "127.0.0.1",
+                "value: {value}"
+            );
+        }
+
+        // A single valid hop is still honored.
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(client_ip(&headers, addr, true), "203.0.113.9");
+    }
 
     #[tokio::test]
     async fn a_slow_request_gets_the_documented_error_envelope() {

@@ -52,8 +52,18 @@ pub async fn create(
     }
 
     let kind = request.kind.as_deref().unwrap_or("client").to_string();
+    // A ticket must not carry more authority than the credential that minted
+    // it: a device credential is scoped to its device and may never mint the
+    // user-scoped `client` ticket, which would survive device revocation.
     let (role, device_id) = match kind.as_str() {
-        "client" => ("client", None),
+        "client" => match &actor {
+            Actor::User(_) => ("client", None),
+            Actor::Device(_) => {
+                return Err(ApiError::forbidden(
+                    "a client ticket requires a user access token",
+                ))
+            }
+        },
         "device" => match &actor {
             Actor::Device(DeviceActor { device_id, .. }) => ("device", Some(device_id.clone())),
             Actor::User(_) => {

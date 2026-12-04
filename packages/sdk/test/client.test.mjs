@@ -231,3 +231,61 @@ test("an ack on a CLOSING socket is dropped instead of thrown", async () => {
     false,
   );
 });
+
+test("reply refuses to fall back to plaintext when the peer has no key", async () => {
+  const { connection, socket } = await openConnection();
+  const messages = [];
+  connection.on("message", (message) => messages.push(message));
+
+  // A peer that never sent `hello` advertises no key, so `from.publicKey` is
+  // absent. Encrypting is then impossible, and a silent plaintext fallback is
+  // not acceptable.
+  socket.receive(
+    msgFrame({
+      msgId: "msg_nokey",
+      from: { userId: "usr_2", deviceId: "dev_2", connectionId: "conn_3" },
+    }),
+  );
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].from.publicKey, undefined);
+
+  const sentBefore = socket.sent.length;
+  assert.throws(
+    () => connection.reply(messages[0], { text: "hi" }),
+    (error) => error?.code === "no_peer_key",
+  );
+  assert.equal(socket.sent.length, sentBefore, "no frame may be sent");
+
+  // Plaintext is still available, but only when asked for explicitly.
+  connection.reply(messages[0], { text: "hi" }, { encrypt: false });
+  assert.equal(socket.sent.length, sentBefore + 1);
+  const frame = socket.sent.at(-1);
+  assert.equal(frame.type, "msg");
+  assert.equal(frame.enc, undefined, "an explicit plaintext reply carries no header");
+  assert.equal(frame.contentType, "json");
+  assert.deepEqual(frame.to, { kind: "connection", id: "conn_3" });
+  assert.equal(frame.replyTo, "msg_nokey");
+});
+
+test("the dedupe set evicts one id at a time instead of clearing", async () => {
+  const { connection, socket } = await openConnection();
+  const delivered = [];
+  connection.on("message", (message) => delivered.push(message.msgId));
+
+  const total = 4097;
+  for (let index = 1; index <= total; index += 1) {
+    socket.receive(msgFrame({ msgId: `msg_${index}`, seq: index }));
+  }
+  assert.equal(delivered.length, total);
+
+  // The oldest ids are evicted to stay bounded, but a replay of the most recent
+  // ones must still be recognized. Before the fix the 4097th frame cleared the
+  // whole set, so this replay was delivered a second time.
+  socket.receive(msgFrame({ msgId: `msg_${total - 1}`, seq: total - 1 }));
+
+  assert.equal(
+    delivered.filter((msgId) => msgId === `msg_${total - 1}`).length,
+    1,
+  );
+  assert.equal(delivered.length, total);
+});
