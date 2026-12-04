@@ -21,7 +21,13 @@ fn read_ca(path: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("could not read the CA certificate at {}", path.display()))
 }
 
-/// Build the HTTP client, adding the CA when one is configured.
+/// Build the HTTP client, trusting exactly the configured CA when one is given.
+///
+/// The HTTP path carries the bearer credential, so it must pin as tightly as
+/// the WebSocket path does. `add_root_certificate` alone *adds* to the built-in
+/// webpki roots, which would leave every publicly trusted certificate accepted
+/// while `--ca-cert` looked like it pinned the connection. Disabling the
+/// built-in roots makes both paths trust the configured CA and nothing else.
 pub fn http_client(ca: Option<&Path>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("airport-device/", env!("CARGO_PKG_VERSION")))
@@ -30,7 +36,9 @@ pub fn http_client(ca: Option<&Path>) -> Result<reqwest::Client> {
         let pem = read_ca(path)?;
         let certificate = reqwest::Certificate::from_pem(&pem)
             .context("the CA file is not a valid PEM certificate")?;
-        builder = builder.add_root_certificate(certificate);
+        builder = builder
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(certificate);
     }
     builder.build().context("could not build the HTTP client")
 }
@@ -69,6 +77,29 @@ pub fn websocket_connector(ca: Option<&Path>) -> Result<Option<Connector>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A configured CA must be *read*: a path that cannot be read fails the
+    /// build instead of quietly leaving a client that trusts the public roots.
+    ///
+    /// The request-side effect of `tls_built_in_root_certs(false)` is only
+    /// observable against a publicly trusted server, which an offline unit test
+    /// cannot stand up, so the pinning itself is covered by construction: the
+    /// CA branch is the only place a root is added, and it turns the built-in
+    /// roots off at the same time.
+    #[test]
+    fn a_missing_ca_file_is_an_error() {
+        let missing = std::env::temp_dir().join("airport-tls-does-not-exist.pem");
+        let error = http_client(Some(&missing)).expect_err("a missing CA must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("could not read the CA certificate"),
+            "{error}"
+        );
+
+        // No CA means the platform roots, as before.
+        assert!(http_client(None).is_ok());
+    }
 
     /// Without a `--ca-cert` the connector is `None`, and the socket is opened
     /// by `tokio-tungstenite`, which builds a `ClientConfig` with

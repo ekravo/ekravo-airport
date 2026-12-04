@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 /// 32 zero bytes, base64 encoded. The stub never completes a handshake, so the
 /// key only has to parse.
-const SECRET_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+// A real 32-byte key: an all-zero key is rejected at load (W16).
+const SECRET_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 
 struct DeviceProcess {
     child: Child,
@@ -141,10 +142,12 @@ fn a_server_that_is_not_airport_stops_the_tunnel() {
 
 #[test]
 fn a_server_url_without_a_scheme_stops_the_tunnel() {
-    // Rejected before any traffic, so this needs no stub server.
+    // Rejected before any traffic, so this needs no stub server. The scheme is
+    // now checked when the config is loaded (W16), so the message comes from the
+    // config loader rather than from `session()`; both say what to use.
     let (dir, config) = temp_config("airport.example.com:8787");
 
-    assert_fatal_exit(&config, "must start with http:// or https://");
+    assert_fatal_exit(&config, "has no scheme; use https://host[:port]");
 
     let _ = fs::remove_dir_all(dir);
 }

@@ -465,6 +465,13 @@ AIRPORT_PUBLIC_URL=https://airport.example.com
 `X-Forwarded-For` is only honored when `AIRPORT_TRUST_PROXY=true`. Never enable
 it on a directly exposed instance.
 
+The default bind is `127.0.0.1:8787`, which is what a proxy deployment wants:
+the proxy is the only reachable listener. An `https://` `AIRPORT_PUBLIC_URL`
+is refused at startup unless Airport has its own TLS (`AIRPORT_TLS_CERT` and
+`AIRPORT_TLS_KEY`) or `AIRPORT_TRUST_PROXY=true` says a proxy terminates it,
+because otherwise ticket responses would advertise a `wss://` URL the process
+cannot serve.
+
 ## Backups
 
 SQLite runs in WAL mode. A plain file copy while the server is running can miss

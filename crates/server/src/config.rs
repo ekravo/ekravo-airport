@@ -92,11 +92,27 @@ impl std::fmt::Debug for Config {
     }
 }
 
-fn var(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+/// The signing key published in this repository and in `.env.example`. It is
+/// long enough to pass the length check, but anyone who can read the source can
+/// mint tokens with it, so a production server must refuse to start with it.
+pub const PUBLISHED_DEV_SECRET: &str = "airport-development-secret-not-for-production-use";
+
+/// Read one variable.
+///
+/// A value that is not valid UTF-8 is an error, not an absent variable.
+/// `env::var` reports it as `NotUnicode`, and turning that into `None` made
+/// `AIRPORT_TLS_CERT` silently fall back to "no TLS": the server would then
+/// listen in plaintext with no diagnostic at all.
+fn var(name: &'static str) -> Result<Option<String>, ConfigError> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value.trim().to_string()).filter(|value| !value.is_empty())),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ConfigError::invalid(
+            name,
+            "is not valid UTF-8; it cannot be used, and ignoring it would silently change the \
+             server's security posture (for a TLS path that means plaintext)",
+        )),
+    }
 }
 
 fn parse<T>(name: &'static str, default: T) -> Result<T, ConfigError>
@@ -104,7 +120,7 @@ where
     T: FromStr,
     T::Err: std::fmt::Display,
 {
-    match var(name) {
+    match var(name)? {
         Some(raw) => raw
             .parse::<T>()
             .map_err(|error| ConfigError::invalid(name, error.to_string())),
@@ -113,7 +129,7 @@ where
 }
 
 fn parse_bool(name: &'static str, default: bool) -> Result<bool, ConfigError> {
-    match var(name).as_deref() {
+    match var(name)?.as_deref() {
         None => Ok(default),
         Some("1" | "true" | "TRUE" | "yes" | "on") => Ok(true),
         Some("0" | "false" | "FALSE" | "no" | "off") => Ok(false),
@@ -172,8 +188,22 @@ fn validate_origin(name: &'static str, origin: &str) -> Result<(), ConfigError> 
 }
 
 fn parse_origins(name: &'static str, default: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    let Some(raw) = var(name) else {
-        return Ok(default);
+    // `var` maps a set-but-blank value to `None`, which is the same shape as an
+    // unset variable. For this control that difference matters: an empty list
+    // is the sentinel that disables CORS *and* removes the WebSocket Origin
+    // gate, so a variable the operator did set must never produce it silently.
+    let raw = match var(name)? {
+        Some(raw) => raw,
+        None => {
+            if env::var_os(name).is_some() {
+                return Err(ConfigError::invalid(
+                    name,
+                    "is set but empty; unset it to disable cross-origin access, or list at \
+                     least one http(s) origin",
+                ));
+            }
+            return Ok(default);
+        }
     };
     let mut origins = Vec::new();
     for entry in raw.split(',') {
@@ -185,6 +215,15 @@ fn parse_origins(name: &'static str, default: Vec<String>) -> Result<Vec<String>
         // Schemes and hosts are case-insensitive and browsers send lowercase.
         origins.push(origin.to_ascii_lowercase());
     }
+    if origins.is_empty() {
+        return Err(ConfigError::invalid(
+            name,
+            format!(
+                "`{raw}` lists no origins; an empty list disables CORS and the WebSocket \
+                 Origin check, so unset it or name at least one http(s) origin"
+            ),
+        ));
+    }
     Ok(origins)
 }
 
@@ -194,22 +233,34 @@ impl Config {
     /// The environment file itself is loaded by `main` (`.env` by default, or
     /// `AIRPORT_ENV_FILE`), so this function only sees ordinary variables.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let bind_addr: SocketAddr = var("AIRPORT_BIND_ADDR")
-            .unwrap_or_else(|| "0.0.0.0:8787".to_string())
+        // A loopback default keeps a plaintext instance off the network unless
+        // the operator asks otherwise. Containers and proxies set
+        // AIRPORT_BIND_ADDR=0.0.0.0:8787 explicitly.
+        let bind_addr: SocketAddr = var("AIRPORT_BIND_ADDR")?
+            .unwrap_or_else(|| "127.0.0.1:8787".to_string())
             .parse()
             .map_err(|error| ConfigError::invalid("AIRPORT_BIND_ADDR", format!("{error}")))?;
 
         let jwt_secret =
-            var("AIRPORT_JWT_SECRET").ok_or(ConfigError::Missing("AIRPORT_JWT_SECRET"))?;
+            var("AIRPORT_JWT_SECRET")?.ok_or(ConfigError::Missing("AIRPORT_JWT_SECRET"))?;
         if jwt_secret.len() < 32 {
             return Err(ConfigError::invalid(
                 "AIRPORT_JWT_SECRET",
                 "must be at least 32 characters; generate one with `openssl rand -base64 48`",
             ));
         }
+        // Long enough to pass the check above, but published in this repository:
+        // anyone with the source can forge an access token.
+        if jwt_secret == PUBLISHED_DEV_SECRET {
+            return Err(ConfigError::invalid(
+                "AIRPORT_JWT_SECRET",
+                "is the development secret published in this repository, so anyone can forge \
+                 tokens with it; generate a private one with `openssl rand -base64 48`",
+            ));
+        }
 
         let database_url =
-            var("AIRPORT_DATABASE_URL").unwrap_or_else(|| "sqlite://data/airport.db".to_string());
+            var("AIRPORT_DATABASE_URL")?.unwrap_or_else(|| "sqlite://data/airport.db".to_string());
 
         let max_payload_bytes: usize = parse("AIRPORT_MAX_PAYLOAD_BYTES", 256 * 1024)?;
         if !(1024..=8 * 1024 * 1024).contains(&max_payload_bytes) {
@@ -226,8 +277,8 @@ impl Config {
             ));
         }
 
-        let tls_cert = var("AIRPORT_TLS_CERT");
-        let tls_key = var("AIRPORT_TLS_KEY");
+        let tls_cert = var("AIRPORT_TLS_CERT")?;
+        let tls_key = var("AIRPORT_TLS_KEY")?;
         let tls = match (tls_cert, tls_key) {
             (Some(cert), Some(key)) => Some(TlsConfig {
                 cert_path: PathBuf::from(cert),
@@ -243,12 +294,12 @@ impl Config {
         };
 
         let public_url =
-            var("AIRPORT_PUBLIC_URL").map(|value| value.trim_end_matches('/').to_string());
+            var("AIRPORT_PUBLIC_URL")?.map(|value| value.trim_end_matches('/').to_string());
         if let Some(url) = &public_url {
             validate_origin("AIRPORT_PUBLIC_URL", url)?;
         }
 
-        let log_format = match var("AIRPORT_LOG_FORMAT").as_deref() {
+        let log_format = match var("AIRPORT_LOG_FORMAT")?.as_deref() {
             None | Some("json") => LogFormat::Json,
             Some("text" | "pretty") => LogFormat::Text,
             Some(other) => {
@@ -320,7 +371,21 @@ impl Config {
             trust_proxy: parse_bool("AIRPORT_TRUST_PROXY", false)?,
         };
         config.validate()?;
+        if config.is_plaintext_on_a_public_interface() {
+            tracing::warn!(
+                bind = %config.bind_addr,
+                "listening without TLS on a non-loopback address: bearer credentials and message \
+                 contents cross the network in cleartext. Configure AIRPORT_TLS_CERT and \
+                 AIRPORT_TLS_KEY, or bind 127.0.0.1 behind a TLS-terminating proxy."
+            );
+        }
         Ok(config)
+    }
+
+    /// True when the process accepts connections from other hosts and has no
+    /// TLS of its own, so every request and WebSocket frame is in the clear.
+    pub fn is_plaintext_on_a_public_interface(&self) -> bool {
+        self.tls.is_none() && !self.bind_addr.ip().is_loopback()
     }
 
     /// Reject values that parse but cannot work. A zero queue depth, a ticket
@@ -330,6 +395,20 @@ impl Config {
     fn validate(&self) -> Result<(), ConfigError> {
         if let Some(url) = &self.public_url {
             validate_origin("AIRPORT_PUBLIC_URL", url)?;
+            // An https origin makes `websocket_url` emit `wss://`, so a server
+            // with no TLS of its own would hand every client a URL it cannot
+            // serve. A proxy that terminates TLS is the one supported exception,
+            // and the operator declares it with AIRPORT_TRUST_PROXY.
+            let secure = url.starts_with("https://") || url.starts_with("wss://");
+            if secure && self.tls.is_none() && !self.trust_proxy {
+                return Err(ConfigError::invalid(
+                    "AIRPORT_PUBLIC_URL",
+                    "is https:// but no in-process TLS is configured, so clients would be handed \
+                     a wss:// URL this server cannot serve; set AIRPORT_TLS_CERT and \
+                     AIRPORT_TLS_KEY, or set AIRPORT_TRUST_PROXY=true when a proxy in front \
+                     terminates TLS",
+                ));
+            }
         }
 
         fn range(name: &'static str, value: i64, min: i64, max: i64) -> Result<(), ConfigError> {
@@ -438,7 +517,7 @@ impl Config {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             public_url: None,
             database_url: "sqlite::memory:".into(),
-            jwt_secret: "airport-development-secret-not-for-production-use".into(),
+            jwt_secret: PUBLISHED_DEV_SECRET.into(),
             access_token_ttl_secs: 900,
             refresh_token_ttl_secs: 30 * 24 * 60 * 60,
             pairing_ttl_secs: 600,
@@ -557,6 +636,9 @@ mod tests {
     #[test]
     fn public_url_must_be_an_origin_without_a_path_or_credentials() {
         let mut config = Config::dev_defaults();
+        // The scheme/TLS cross-check is covered separately; this test is about
+        // the shape of the origin itself.
+        config.trust_proxy = true;
 
         config.public_url = Some("https://airport.example.com".into());
         assert!(config.validate().is_ok());
@@ -575,5 +657,176 @@ mod tests {
 
         config.public_url = Some("https://airport.example.com:".into());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn an_https_public_url_requires_tls_or_a_trusted_proxy() {
+        let mut config = Config::dev_defaults();
+        config.public_url = Some("https://airport.example.com".into());
+        // No TLS, no proxy: clients would get a wss:// URL this server cannot
+        // serve, so startup must fail instead of handing one out.
+        assert!(config.validate().is_err());
+
+        config.tls = Some(TlsConfig {
+            cert_path: "cert.pem".into(),
+            key_path: "key.pem".into(),
+        });
+        assert!(config.validate().is_ok());
+
+        // The documented reverse-proxy deployment: TLS is terminated upstream.
+        let mut config = Config::dev_defaults();
+        config.public_url = Some("https://airport.example.com".into());
+        config.trust_proxy = true;
+        assert!(config.validate().is_ok());
+
+        // A plaintext origin never claims a scheme the process cannot serve.
+        let mut config = Config::dev_defaults();
+        config.public_url = Some("http://airport.example.com".into());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_plaintext_public_bind_is_reported_and_the_default_is_loopback() {
+        let mut config = Config::dev_defaults();
+        assert!(
+            !config.is_plaintext_on_a_public_interface(),
+            "the development default binds loopback"
+        );
+
+        config.bind_addr = SocketAddr::from(([0, 0, 0, 0], 8787));
+        assert!(config.is_plaintext_on_a_public_interface());
+
+        config.tls = Some(TlsConfig {
+            cert_path: "cert.pem".into(),
+            key_path: "key.pem".into(),
+        });
+        assert!(!config.is_plaintext_on_a_public_interface());
+
+        // The environment default is loopback too: a plaintext instance must
+        // not be reachable from the network unless the operator asks for it.
+        let _env = EnvGuard::new(&[("AIRPORT_JWT_SECRET", "a".repeat(48).as_str())]);
+        let config = Config::from_env().expect("a generated secret is enough");
+        assert_eq!(config.bind_addr, SocketAddr::from(([127, 0, 0, 1], 8787)));
+        assert!(!config.is_plaintext_on_a_public_interface());
+    }
+
+    /// Serialises tests that mutate the process environment, which `from_env`
+    /// reads. The guard restores every `AIRPORT_*` variable it touched. Only one
+    /// guard may be alive at a time: the lock is not reentrant, so a second
+    /// `EnvGuard` in the same scope would deadlock the test thread.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new(pairs: &[(&str, &str)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            // Start from a clean slate: an ambient AIRPORT_* variable in the
+            // developer's shell must not change what a test is asserting.
+            let mut saved = Vec::new();
+            for (name, value) in std::env::vars_os() {
+                let name = name.to_string_lossy().to_string();
+                if name.starts_with("AIRPORT_") {
+                    std::env::remove_var(&name);
+                    saved.push((name, Some(value)));
+                }
+            }
+            for (name, value) in pairs {
+                saved.push(((*name).to_string(), std::env::var_os(name)));
+                std::env::set_var(name, value);
+            }
+            Self { _lock: lock, saved }
+        }
+
+        fn set_raw(&self, name: &str, value: std::ffi::OsString) {
+            std::env::set_var(name, value);
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // Reversed so a variable saved twice ends at its original value.
+            for (name, value) in self.saved.iter().rev() {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_published_development_secret_is_rejected() {
+        let different = format!("{PUBLISHED_DEV_SECRET}.");
+        {
+            let _env = EnvGuard::new(&[("AIRPORT_JWT_SECRET", PUBLISHED_DEV_SECRET)]);
+            let error = Config::from_env().expect_err("the published secret must not be accepted");
+            let rendered = error.to_string();
+            assert!(rendered.contains("AIRPORT_JWT_SECRET"), "{rendered}");
+            assert!(rendered.contains("published"), "{rendered}");
+        }
+
+        // One character different is not the published value.
+        let _env = EnvGuard::new(&[("AIRPORT_JWT_SECRET", different.as_str())]);
+        assert!(Config::from_env().is_ok());
+    }
+
+    #[test]
+    fn a_secret_that_is_too_short_is_still_rejected() {
+        let _env = EnvGuard::new(&[("AIRPORT_JWT_SECRET", "too-short")]);
+        assert!(Config::from_env().is_err());
+    }
+
+    #[test]
+    fn trusted_origins_set_but_empty_is_rejected() {
+        let secret = "a".repeat(48);
+        // `[]` is the sentinel that turns CORS *and* the WebSocket Origin gate
+        // off, so a comma-only value must fail instead of failing open.
+        for value in [",,", " , ", ""] {
+            let _env = EnvGuard::new(&[
+                ("AIRPORT_JWT_SECRET", secret.as_str()),
+                ("AIRPORT_TRUSTED_ORIGINS", value),
+            ]);
+            let error = Config::from_env().expect_err("empty origin list must fail");
+            assert!(
+                error.to_string().contains("AIRPORT_TRUSTED_ORIGINS"),
+                "{error}"
+            );
+        }
+
+        // A real origin still parses, and an unset variable stays the default.
+        {
+            let _env = EnvGuard::new(&[
+                ("AIRPORT_JWT_SECRET", secret.as_str()),
+                ("AIRPORT_TRUSTED_ORIGINS", "https://app.example.com,,"),
+            ]);
+            let config = Config::from_env().expect("a listed origin is enough");
+            assert_eq!(config.trusted_origins, vec!["https://app.example.com"]);
+        }
+
+        let _env = EnvGuard::new(&[("AIRPORT_JWT_SECRET", secret.as_str())]);
+        let config = Config::from_env().expect("unset is not empty");
+        assert!(config.trusted_origins.is_empty());
+    }
+
+    /// A non-UTF-8 TLS path used to become `None`, which starts the server in
+    /// plaintext with no diagnostic. It must be an error instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_tls_path_is_an_error_not_plaintext() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let secret = "a".repeat(48);
+        let env = EnvGuard::new(&[("AIRPORT_JWT_SECRET", secret.as_str())]);
+        env.set_raw(
+            "AIRPORT_TLS_CERT",
+            std::ffi::OsString::from_vec(b"/etc/airport/cer\xfft.pem".to_vec()),
+        );
+        let error = Config::from_env().expect_err("a non-UTF-8 path cannot be used");
+        assert!(error.to_string().contains("AIRPORT_TLS_CERT"), "{error}");
+        assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 }

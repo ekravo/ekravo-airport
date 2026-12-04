@@ -42,6 +42,16 @@ impl DeviceKeys {
         let array: [u8; 32] = bytes
             .try_into()
             .map_err(|_| anyhow!("private key must be 32 bytes"))?;
+        // An all-zero scalar is a valid X25519 key whose public half is also
+        // all-zero, so it looks like a working identity while anyone can derive
+        // it. It only ever arrives from a truncated write, a template, or a
+        // deliberate placeholder, so refuse it instead of using it.
+        if array.iter().all(|byte| *byte == 0) {
+            bail!(
+                "private key is all zero bytes, which is not a secret; generate a new identity \
+                 with `airport-device pair`"
+            );
+        }
         let secret = StaticSecret::from(array);
         let public = PublicKey::from(&secret);
         Ok(Self {
@@ -244,6 +254,27 @@ mod tests {
         let keys = DeviceKeys::generate();
         let restored = DeviceKeys::from_secret_b64(&keys.secret_b64()).unwrap();
         assert_eq!(restored.public_b64(), keys.public_b64());
+    }
+
+    #[test]
+    fn an_all_zero_private_key_is_rejected() {
+        // 32 zero bytes in base64: a valid X25519 scalar with a publicly
+        // derivable public key, so it must never be loaded as an identity.
+        let zero = B64.encode([0u8; 32]);
+        let error = match DeviceKeys::from_secret_b64(&zero) {
+            Ok(_) => panic!("an all-zero key must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("zero"), "{error}");
+
+        // One non-zero byte is a real, if unusual, identity.
+        let mut almost_zero = [0u8; 32];
+        almost_zero[31] = 1;
+        assert!(DeviceKeys::from_secret_b64(&B64.encode(almost_zero)).is_ok());
+
+        // Wrong lengths and bad base64 still fail with their own messages.
+        assert!(DeviceKeys::from_secret_b64(&B64.encode([0u8; 31])).is_err());
+        assert!(DeviceKeys::from_secret_b64("not base64!!").is_err());
     }
 
     // Fixed inputs shared with packages/sdk/test/crypto.test.mjs. Both
