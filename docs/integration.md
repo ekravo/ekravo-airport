@@ -46,10 +46,15 @@ end-to-end encryption that the relay cannot read.
    (`ekravo://airport/pair?server=…&code=…`) or a paste field, then calls
    `POST /api/v1/devices/pair` with its X25519 public key. Never log the code.
 4. **Event handlers are an allowlist.** Suggested first handlers:
-   - `ping` → reply `pong` (health of the tunnel)
+   - `app.ping` → reply `app.pong` (a health check you define)
    - `app.focus` → bring the window forward
    - `workspace.open` → open a project the user has already approved
    - `chat.send` → route into the existing chat runtime
+   These are application-defined event names. Do not name one `ping` or `pong`:
+   those are protocol control frames (`{"v":1,"type":"ping"}` and the
+   `pong` reply) that the SDK and the reference device answer internally, and a
+   `ping` *event* is a different namespace that will confuse anyone reading a
+   frame log.
    No `exec`, no generic file read/write, no arbitrary URL fetch. Validate the
    payload again on the device.
 5. **Respect revocation.** On a `revoked` frame, stop reconnecting, clear the
@@ -65,11 +70,55 @@ end-to-end encryption that the relay cannot read.
 8. **Never trust the relay's payload shape.** Airport validates framing and size,
    not your application schema.
 
+### Receive path
+
+The SDK acknowledges for you by default (`autoAck: true`). Turn it off when the
+message must be persisted before the mailbox row is retired, and then ack
+explicitly — always with the frame's `seq`:
+
+```ts
+import { AirportClient } from "@ekravo/airport-sdk";
+
+const airport = new AirportClient({ baseUrl: process.env.AIRPORT_BASE_URL! });
+await airport.login(email, password);
+
+const connection = airport.connect({ autoAck: false });
+const seen = new Set<string>();
+
+connection.on("error", (error) => {
+  console.error(error.code, error.fatal, error.message);
+});
+connection.on("close", ({ reconnecting }) => console.log("close", reconnecting));
+
+connection.on("message", async (message) => {
+  if (seen.has(message.msgId)) {
+    // A replay means the earlier ack was lost or throttled. Ack again with the
+    // same seq so the row cannot strand.
+    connection.ack(message.msgId, message.seq);
+    return;
+  }
+  await persist(message); // application work, durable before the ack
+  seen.add(message.msgId);
+  connection.ack(message.msgId, message.seq);
+});
+
+await connection.ready; // rejects on unauthorized, insecure_transport, revoked
+```
+
+`message` is `{ msgId, event, data, encrypted, from, replyTo, seq, deliveryId,
+raw }`. `from.publicKey` is the sender's X25519 key when it advertised one, and
+`connection.reply(message, data)` answers on the same connection with event
+`<event>.reply`. See
+[SDK → Delivery semantics](../packages/sdk/README.md#delivery-semantics) for the
+dedupe key and the fatal-error set.
+
 ### Ekravo Website (client side)
 
-1. **Configuration.** Add `AIRPORT_BASE_URL` (server origin) and an allowlist of
-   event names the web app may send. Airport itself is origin-agnostic; CORS is
-   controlled by `AIRPORT_TRUSTED_ORIGINS`.
+1. **Configuration.** Add your app's own `AIRPORT_BASE_URL` (the server origin;
+   this is a setting for the consuming app, not an Airport server variable) and
+   an allowlist of event names the web app may send. Airport itself is
+   origin-agnostic; cross-origin browser access is controlled by the server's
+   `AIRPORT_TRUSTED_ORIGINS`.
 2. **Ticket issuance.** The browser needs a short-lived ticket. Either:
    - call Airport directly from the browser with the user's Airport access token,
      or
@@ -84,17 +133,39 @@ end-to-end encryption that the relay cannot read.
 4. **Device list UI.** Use `GET /api/v1/devices` for owned devices and
    `GET /api/v1/devices/shared` for devices shared with the user. Show `online`
    and `publicKey`.
-5. **Sharing UI.** `POST /api/v1/grants` takes an email and event patterns.
-   Default to the narrowest pattern that works (`chat.*`, not `*`). Revocation is
-   `DELETE /api/v1/grants/{id}` and takes effect on the next message.
+5. **Sharing UI.** `POST /api/v1/grants` takes a device, a grantee email, and
+   `allowedEvents` — which is **required**: omitting it (or sending `null`) is a
+   `400`, so a share cannot silently become full access.
+
+   ```json
+   { "deviceId": "dev_…", "granteeEmail": "friend@example.com", "allowedEvents": ["chat.*"] }
+   ```
+
+   `allowedEvents` is 1-20 patterns; each is `*`, an exact event name, or a
+   prefix ending in `*`, and it is matched against `event` on send. Default to
+   the narrowest pattern that works (`chat.*`, not `*`). Revocation is
+   `DELETE /api/v1/grants/{id}` and takes effect on the next message; the
+   grantee's live connections also receive a `grant.revoked` frame. See
+   [API → Grants](api.md#grants).
 6. **No secret in the browser beyond the access token.** The refresh token may be
    kept in an httpOnly cookie if the website proxies auth; otherwise keep both in
    memory. Never put a device credential in a web page.
 7. **Handle disconnect explicitly.** `recipient_unavailable` means the browser
    must queue or ask the user, not retry in a tight loop.
-8. **E2EE requires the device's public key.** Use `encryptWith: device.publicKey`
-   and let the device answer with `from.publicKey`. Persist the client identity
-   if replies must survive a reload.
+8. **E2EE requires the device's public key.** Pass `encryptWith:
+   device.publicKey` (from `GET /api/v1/devices`) and let the device answer with
+   `from.publicKey`. Persist the client identity with `exportIdentity()` /
+   `identityFromSecret()` if replies must survive a reload.
+
+   ```ts
+   const reply = await connection.request({
+     to: { kind: "device", id: device.id },
+     event: "chat.send",
+     data: { text: "hello" },
+     encryptWith: device.publicKey, // omit to send plaintext
+     timeoutMs: 20_000,
+   });
+   ```
 
 ## Suggested migration path
 
