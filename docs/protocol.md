@@ -101,7 +101,7 @@ one connection arrive in the order the server queued them.
 - The `pong` frame (application level) is only a reply to `ping`; it is not the
   heartbeat itself.
 
-## Client → server frames
+## Client to server frames
 
 Every error caused by a specific `msg` carries its `msgId`. `fatal` is present on
 every `error` frame and is the field that tells a peer whether the socket
@@ -234,7 +234,7 @@ Answered with `pong`. WebSocket-level pings are also used by the server; browser
 answer those automatically. A `ping` is charged against the message bucket, so an
 over-budget one gets a non-fatal `rate_limited`.
 
-## Server → peer frames
+## Server to peer frames
 
 ### `welcome`
 
