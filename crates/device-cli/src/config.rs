@@ -3,7 +3,8 @@
 //! client should move the credential there (see docs/integration.md).
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -68,7 +69,17 @@ impl DeviceConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path()?;
+        self.save_to(&Self::path()?)
+    }
+
+    /// Writes the config to `path` atomically and owner-only.
+    ///
+    /// The temporary file is created with mode 0600 *at open time* rather than
+    /// chmod-ed afterwards, so there is no window in which the private key is
+    /// world-readable, and the mode survives `rename`. On non-Unix systems the
+    /// file inherits the user profile ACLs; SECURITY.md documents that a
+    /// production client should use DPAPI or the credential manager there.
+    fn save_to(&self, path: &Path) -> Result<()> {
         let dir = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("the device config path has no directory"))?;
@@ -76,9 +87,40 @@ impl DeviceConfig {
         restrict_dir(dir)?;
         let temporary = path.with_extension("tmp");
         let data = serde_json::to_vec_pretty(self)?;
-        fs::write(&temporary, &data)?;
-        restrict(&temporary)?;
-        fs::rename(&temporary, &path)?;
+
+        // `create_new` refuses to open an existing file, so a `device.tmp` left
+        // behind by a crash would wedge every later save. Clearing it first is
+        // preferable to an `AlreadyExists` retry loop: it is a single call, and
+        // a stale temporary is worthless by definition. If the file exists and
+        // cannot be removed, `create_new` below reports the real error.
+        let _ = fs::remove_file(&temporary);
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        let mut file = options.open(&temporary).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            anyhow::Error::new(error).context(format!("could not create {}", temporary.display()))
+        })?;
+
+        if let Err(error) = file.write_all(&data).and_then(|()| file.sync_all()) {
+            // Close before unlinking so the removal works on every platform.
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err(anyhow::Error::new(error)
+                .context(format!("could not write {}", temporary.display())));
+        }
+        drop(file);
+
+        fs::rename(&temporary, path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            anyhow::Error::new(error).context(format!("could not replace {}", path.display()))
+        })?;
         Ok(())
     }
 
@@ -93,28 +135,11 @@ impl DeviceConfig {
 }
 
 #[cfg(unix)]
-fn restrict(path: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = fs::metadata(path)?.permissions();
-    permissions.set_mode(0o600);
-    fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(unix)]
 fn restrict_dir(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut permissions = fs::metadata(path)?.permissions();
     permissions.set_mode(0o700);
     fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn restrict(path: &std::path::Path) -> Result<()> {
-    // Windows ACLs are inherited from the user profile; SECURITY.md documents
-    // that a production client should use DPAPI or the credential manager.
-    let _ = path;
     Ok(())
 }
 
@@ -164,5 +189,110 @@ mod tests {
         assert_eq!(decoded.credential, config.credential);
         assert_eq!(decoded.private_key, config.private_key);
         assert_eq!(decoded.public_key, config.public_key);
+    }
+
+    /// A scratch directory that removes itself, so tests never touch the real
+    /// user config directory or the process-wide `AIRPORT_DEVICE_CONFIG`.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "airport-config-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            );
+            let path = std::env::temp_dir().join(unique);
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create scratch dir");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_the_config_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("mode");
+        let path = dir.join("device.json");
+        sample().save_to(&path).expect("save");
+
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "config must not be group/world accessible, got {mode:o}"
+        );
+        assert_eq!(
+            mode & 0o400,
+            0o400,
+            "owner must be able to read, got {mode:o}"
+        );
+        assert_eq!(
+            fs::metadata(dir.path())
+                .expect("dir metadata")
+                .permissions()
+                .mode()
+                & 0o077,
+            0,
+            "the config directory must stay owner-only too"
+        );
+        // The content survived the atomic replace intact.
+        let reloaded = fs::read_to_string(&path).expect("read back");
+        assert!(reloaded.contains(&sample().device_id));
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "no temporary left behind"
+        );
+    }
+
+    #[test]
+    fn save_replaces_a_stale_temporary_file() {
+        let dir = TempDir::new("stale");
+        let path = dir.join("device.json");
+        fs::write(path.with_extension("tmp"), b"garbage from a crashed run").expect("seed temp");
+
+        sample()
+            .save_to(&path)
+            .expect("save over a stale temporary");
+
+        assert!(!path.with_extension("tmp").exists());
+        assert!(path.exists());
+    }
+
+    /// A failure that can be forced portably: the rename target is a directory,
+    /// so `fs::rename` fails after the temporary file was already written and
+    /// fsynced. The cleanup invariant under test is that no `device.tmp` (which
+    /// holds the private key) is left behind on that error path.
+    #[test]
+    fn a_failed_save_leaves_no_temporary_file() {
+        let dir = TempDir::new("failed");
+        let path = dir.join("device.json");
+        fs::create_dir_all(path.join("occupied")).expect("make target a directory");
+
+        let error = sample()
+            .save_to(&path)
+            .expect_err("rename onto a directory must fail");
+
+        assert!(!format!("{error}").is_empty());
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "a failed save must not leave the private key in device.tmp"
+        );
     }
 }
