@@ -1,76 +1,93 @@
 # HTTP API
 
-Base path: `/api/v1`. All bodies are JSON. Every failure — including a malformed
-body, an unknown route, and a wrong method — uses:
+`/api/v1` is the base path for everything except the probes, `/version`, and the
+WebSocket upgrade, which are absolute paths (`/healthz`, `/readyz`, `/version`,
+`/v1/connect`). All request and response bodies are JSON.
+
+Every failure — including a malformed body, an unknown route, and a wrong
+method — uses the same envelope:
 
 ```json
 { "error": { "code": "forbidden", "message": "you do not have access to this device" } }
 ```
 
-API responses carry `Cache-Control: no-store`, because they can contain tokens
-or account details. A `429` also carries `Retry-After: 60`. A request that does
-not finish within 30 seconds is cancelled with `408 request_timeout`; a body
-larger than `AIRPORT_MAX_FRAME_BYTES` is refused with `413 payload_too_large`.
-Both use the same error envelope.
+| Status | `error.code` | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | Body is not valid JSON, or a field fails validation |
+| 401 | `unauthorized` | Missing, malformed, expired, or revoked credential; disabled account |
+| 403 | `forbidden` | Authenticated but not allowed, or registration is closed |
+| 404 | `not_found` | Unknown route, or a resource that is unknown or not yours |
+| 405 | `method_not_allowed` | Known path, wrong method |
+| 409 | `conflict` | Duplicate account or grant, or a registration race |
+| 413 | `payload_too_large` | Body over `AIRPORT_MAX_FRAME_BYTES` |
+| 422 | `invalid_request` | Body is valid JSON but does not match the schema |
+| 429 | `rate_limited` | Over a budget; also carries `Retry-After: 60` |
+| 500 | `internal` | Server-side failure |
+| 503 | `unavailable` | Readiness probe failed |
+| 408 | `request_timeout` | The request did not finish within 30 seconds |
+
+Response headers:
+
+- `/api/v1` responses carry `Cache-Control: no-store`, because they can contain
+  tokens or account details. Error responses carry it on every route. The probes,
+  `/version`, and `/v1/connect` do not.
+- The 30-second request timeout applies to `/api/v1` only. `/readyz` bounds
+  itself to 2 seconds; the probes and `/version` have no timeout.
+- `/api/v1` bodies over `AIRPORT_MAX_FRAME_BYTES` are refused with `413
+  payload_too_large`, using the same envelope.
+- A `GET` route also answers `HEAD`. When `AIRPORT_TRUSTED_ORIGINS` is set,
+  `OPTIONS` preflight is answered for the allowed origins.
 
 Authentication is `Authorization: Bearer <access token>` unless noted. Device
-credentials use the same header and are accepted only where stated. Timestamps in
-responses are RFC 3339 UTC strings; internal storage uses Unix seconds.
+credentials (`airport_dev_…`) use the same header and are accepted only where
+stated. Timestamps in responses are RFC 3339 UTC strings; internal storage uses
+Unix seconds.
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| GET | `/healthz` | none | Liveness |
-| GET | `/readyz` | none | Database readiness |
-| GET | `/version` | none | Server and protocol version |
-| POST | `/auth/register` | none | Create an account |
-| POST | `/auth/login` | none | Sign in |
-| POST | `/auth/refresh` | none | Rotate a refresh token |
-| POST | `/auth/logout` | none | Revoke a refresh token and every access token for the account |
-| GET | `/me` | user | Current account and device count |
-| POST | `/devices/pairing` | user | Create a one-time pairing code |
-| POST | `/devices/pair` | code | Exchange a code for a device credential |
-| GET | `/devices` | user | List owned devices |
-| GET | `/devices/shared` | user | Devices shared with this account |
-| DELETE | `/devices/{id}` | user | Revoke a device |
-| POST | `/devices/{id}/rotate` | user | Replace a device credential |
-| GET | `/grants` | user | Grants owned and received |
-| POST | `/grants` | user | Share a device with another account |
-| DELETE | `/grants/{id}` | owner/grantee | Revoke a grant |
-| POST | `/tickets` | user or device | Mint a WebSocket ticket |
-| GET | `/v1/connect?ticket=…` | ticket | WebSocket upgrade (outside `/api`) |
+## Route index
 
-## Health
+| Method | Path | Auth |
+| --- | --- | --- |
+| GET | `/healthz` | none |
+| GET | `/readyz` | none |
+| GET | `/version` | none |
+| POST | [`/api/v1/auth/register`](#post-authregister) | none |
+| POST | [`/api/v1/auth/login`](#post-authlogin) | none |
+| POST | [`/api/v1/auth/refresh`](#post-authrefresh) | none |
+| POST | [`/api/v1/auth/logout`](#post-authlogout) | none |
+| GET | [`/api/v1/me`](#get-me) | user |
+| POST | [`/api/v1/devices/pairing`](#post-devicespairing) | user |
+| POST | [`/api/v1/devices/pair`](#post-devicespair) | pairing code |
+| GET | [`/api/v1/devices`](#get-devices) | user |
+| GET | [`/api/v1/devices/shared`](#get-devicesshared) | user |
+| DELETE | [`/api/v1/devices/{id}`](#delete-devicesid) | user |
+| POST | [`/api/v1/devices/{id}/rotate`](#post-devicesidrotate) | user |
+| GET | [`/api/v1/grants`](#get-grants) | user |
+| POST | [`/api/v1/grants`](#post-grants) | user |
+| DELETE | [`/api/v1/grants/{id}`](#delete-grantsid) | user (owner or grantee) |
+| POST | [`/api/v1/tickets`](#post-tickets) | user or device |
+| GET | [`/v1/connect`](#websocket-upgrade) | ticket (query parameter) |
 
-`GET /healthz` → `200`
+## Runnable bootstrap
 
-```json
-{ "status": "ok", "version": "0.1.0", "uptimeSeconds": 42, "connections": 3 }
+Every example below uses these shell variables. `jq` is required.
+
+```bash
+export BASE_URL=http://127.0.0.1:8787
+
+# First account on a fresh instance; 409 if it already exists.
+curl -s -X POST "$BASE_URL/api/v1/auth/register" \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"at least 10 characters","displayName":"You"}'
+
+export TOKEN=$(curl -s -X POST "$BASE_URL/api/v1/auth/login" \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"at least 10 characters"}' \
+  | jq -r .accessToken)
+
+curl -s "$BASE_URL/api/v1/me" -H "authorization: Bearer $TOKEN"
 ```
 
-`GET /readyz` → `200` when SQLite answers, `503` otherwise.
-
-```json
-{ "status": "ready", "checks": { "database": "ok" } }
-```
-
-`GET /version` → `200`
-
-```json
-{ "name": "ekravo-airport", "version": "0.1.0", "protocolVersion": 1 }
-```
-
-Readiness is deliberately separate from liveness: a failing database should drain
-traffic, not restart the process.
-
-## Accounts
-
-### `POST /auth/register`
-
-```json
-{ "email": "you@example.com", "password": "at least 10 characters", "displayName": "You" }
-```
-
-`201`:
+`register` and `login` return the same shape, so either can fill `$TOKEN`:
 
 ```json
 {
@@ -82,16 +99,84 @@ traffic, not restart the process.
 }
 ```
 
-- `400` invalid email/password.
-- `403` registration closed (the first account is always allowed).
-- `409` email already registered.
-- `429` too many attempts from this IP.
+`user.displayName` is `null` when none was given. `expiresIn` is seconds.
+
+## Probes
+
+### `GET /healthz`
+
+`200`. Liveness only; it touches no dependencies.
+
+```json
+{ "status": "ok", "version": "0.1.0", "uptimeSeconds": 42, "connections": 3 }
+```
+
+### `GET /readyz`
+
+`200` when SQLite answers a real `SELECT COUNT(*) FROM users`, `503` otherwise.
+The query is bounded to 2 seconds.
+
+```json
+{ "status": "ready", "checks": { "database": "ok" } }
+```
+
+A failure is the standard error envelope with code `unavailable`, not a `checks`
+object:
+
+```json
+{ "error": { "code": "unavailable", "message": "database is not ready" } }
+```
+
+Readiness is deliberately separate from liveness: a failing database should drain
+traffic, not restart the process.
+
+### `GET /version`
+
+`200`.
+
+```json
+{ "name": "ekravo-airport", "version": "0.1.0", "protocolVersion": 1 }
+```
+
+## Accounts
+
+### `POST /auth/register`
+
+No authentication. The first account is always allowed, even with
+`AIRPORT_ALLOW_REGISTRATION=false`.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `email` | string | yes | Trimmed and lowercased; at most 254 characters; one `@` with a dot in the domain |
+| `password` | string | yes | 10–256 characters |
+| `displayName` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
+
+Response `201`: the auth response shown above.
+
+Errors:
+
+| Status | When |
+| --- | --- |
+| 400 | Invalid email or password length |
+| 403 | Registration is closed and an account already exists |
+| 409 | Email already registered |
+| 429 | Over the per-IP or per-email attempt budget |
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/auth/register" \
+  -H 'content-type: application/json' \
+  -d '{"email":"friend@example.com","password":"at least 10 characters"}'
+```
 
 ### `POST /auth/login`
 
-Same request minus `displayName`; same response. `401` for a wrong password or
-unknown account, with identical work performed for both. `403` when the account
-is disabled, and `429` after too many attempts from one IP.
+Same request body as `register` minus `displayName`. Response `200` is the auth
+response. A wrong password and an unknown account return the same `401` and
+perform the same Argon2id work, so the endpoint is not an account oracle.
+
+Errors: `400` invalid email format, `401` bad credentials (also for an email over
+254 characters or a password over 256, checked before hashing), `403` disabled
+account, `429` per-IP budget.
 
 ### `POST /auth/refresh`
 
@@ -99,8 +184,25 @@ is disabled, and `429` after too many attempts from one IP.
 { "refreshToken": "…" }
 ```
 
+Response `200` is flat — there is no `user` object:
+
+```json
+{ "accessToken": "eyJ…", "refreshToken": "…", "tokenType": "Bearer", "expiresIn": 900 }
+```
+
 Returns a new access token and a **new** refresh token. The old token is revoked.
 Reusing an already-rotated token revokes the whole family and returns `401`.
+Errors: `401` for an invalid, expired, reused, or disabled-account token; `429`
+per IP.
+
+```bash
+export REFRESH=$(curl -s -X POST "$BASE_URL/api/v1/auth/login" \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"at least 10 characters"}' | jq -r .refreshToken)
+
+curl -s -X POST "$BASE_URL/api/v1/auth/refresh" \
+  -H 'content-type: application/json' -d "{\"refreshToken\":\"$REFRESH\"}"
+```
 
 ### `POST /auth/logout`
 
@@ -108,154 +210,243 @@ Reusing an already-rotated token revokes the whole family and returns `401`.
 { "refreshToken": "…" }
 ```
 
-`204`, idempotent. Revokes the refresh token **and** invalidates every access
-token already issued to the account: the user's `token_epoch` is incremented and
-access tokens carry the epoch they were minted with, so an outstanding token
-stops working immediately instead of at its expiry. Sign in again to get a token
-with the new epoch. Other accounts are unaffected.
+`204`, idempotent — an unknown or oversized token also gets `204`. Revokes the
+refresh token **and** invalidates every access token already issued to the
+account: the user's `token_epoch` is incremented and access tokens carry the
+epoch they were minted with, so an outstanding token stops working immediately
+instead of at its expiry. Sign in again to get a token with the new epoch. Other
+accounts are unaffected. `429` per IP.
 
 ### `GET /me`
 
+Response `200`:
+
 ```json
-{ "user": { "id": "usr_…", "email": "…", "displayName": "…", "createdAt": "…" }, "devices": 2 }
+{ "user": { "id": "usr_…", "email": "you@example.com", "displayName": "You", "createdAt": "2026-01-01T00:00:00Z" }, "devices": 2 }
 ```
+
+`devices` counts active (non-revoked) devices. `401` for a missing or stale token.
 
 ## Devices
 
 ### `POST /devices/pairing`
 
-```json
-{ "name": "Laptop", "platform": "macos-arm64" }
-```
+Auth: user access token.
 
-`201`:
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | Trimmed; at most 60 characters; empty is `400` |
+| `platform` | string | no | Trimmed; truncated to 64 characters |
+
+Response `201`:
 
 ```json
 { "code": "airport_pair_…", "expiresAt": "2026-01-01T00:10:00Z" }
 ```
 
-The code is single-use, valid for ten minutes, and only its hash is stored. `403`
-when the device cap is reached, `429` when this account requests codes too
-quickly.
+The code is single-use, valid for ten minutes (`AIRPORT_PAIRING_TTL_SECS`), and
+only its hash is stored.
+
+Errors: `400` empty name, `403` device cap reached
+(`AIRPORT_MAX_DEVICES_PER_USER`), `429` this account requested codes too quickly.
+
+```bash
+export PAIR_CODE=$(curl -s -X POST "$BASE_URL/api/v1/devices/pairing" \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"Laptop","platform":"macos-arm64"}' | jq -r .code)
+```
 
 ### `POST /devices/pair`
 
 No bearer token; the pairing code is the authorization.
 
-```json
-{
-  "code": "airport_pair_…",
-  "name": "Laptop",
-  "platform": "macos-arm64",
-  "publicKey": "base64 32-byte X25519 public key"
-}
-```
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `code` | string | yes | The one-time code; at most 256 characters |
+| `name` | string | yes | Trimmed; at most 60 characters |
+| `platform` | string | no | Trimmed; truncated to 64 characters |
+| `publicKey` | string | no | Base64 of exactly 32 non-zero X25519 bytes |
 
-`201`:
+The request is validated before the code is spent, so a malformed name or key
+does not burn a valid code. A disabled owner or a full device list also leaves
+the code usable.
+
+Response `201`:
 
 ```json
 {
   "device": {
     "id": "dev_…", "name": "Laptop", "platform": "macos-arm64",
-    "publicKey": "…", "online": false, "createdAt": "…", "lastSeenAt": null
+    "publicKey": null, "online": false, "createdAt": "2026-01-01T00:00:00Z", "lastSeenAt": null
   },
   "credential": "airport_dev_…"
 }
 ```
 
-The credential is shown **once**. `400` for an invalid, used, or expired code;
-`403` when the account has reached its device cap; `429` for repeated attempts
-from one IP.
+The credential is shown **once**. `platform`, `publicKey`, and `lastSeenAt` are
+`null` when absent.
+
+Errors:
+
+| Status | When |
+| --- | --- |
+| 400 | Invalid, used, or expired code; the owning account is not active; empty name; invalid `publicKey` |
+| 403 | The account already has `AIRPORT_MAX_DEVICES_PER_USER` devices |
+| 409 | The device could not be registered (a concurrent pairing won the race) |
+| 429 | Over the per-IP attempt budget |
+
+The `400` for an inactive account and the `400` for a bad code differ only in
+message text, so do not key behaviour on the status alone.
+
+```bash
+export DEVICE_CRED=$(curl -s -X POST "$BASE_URL/api/v1/devices/pair" \
+  -H 'content-type: application/json' \
+  -d "{\"code\":\"$PAIR_CODE\",\"name\":\"Laptop\"}" | jq -r .credential)
+```
 
 ### `GET /devices`
 
+Response `200`:
+
 ```json
-{ "devices": [ { "id": "dev_…", "name": "Laptop", "platform": "…", "publicKey": "…", "online": true, "createdAt": "…", "lastSeenAt": "…" } ] }
+{ "devices": [ { "id": "dev_…", "name": "Laptop", "platform": "macos-arm64", "publicKey": null, "online": true, "createdAt": "2026-01-01T00:00:00Z", "lastSeenAt": "2026-01-01T00:05:00Z" } ] }
 ```
 
-`online` reflects the live registry at request time.
+`online` reflects the live registry at request time. `platform`, `publicKey`, and
+`lastSeenAt` are nullable.
 
 ### `GET /devices/shared`
 
-Devices another account has shared with this one, including the grant id and the
-allowed event patterns:
+Devices another account has shared with this one.
 
 ```json
-{ "devices": [ { "id": "dev_…", "name": "Workstation", "online": true, "ownerName": "Alex", "grantId": "grant_…", "allowedEvents": ["chat.*"] } ] }
+{
+  "devices": [
+    {
+      "id": "dev_…", "name": "Workstation", "platform": "linux-x64",
+      "publicKey": null, "online": true,
+      "createdAt": "2026-01-01T00:00:00Z", "lastSeenAt": null,
+      "ownerName": "Alex", "grantId": "grant_…", "allowedEvents": ["chat.*"]
+    }
+  ]
+}
 ```
+
+Every `DeviceDto` field is present, plus `ownerName`, `grantId`, and
+`allowedEvents`. `ownerName` is `null` when the owner set no display name.
+Devices whose owner revoked them are filtered out.
 
 ### `DELETE /devices/{id}`
 
-`204`. Closes the live socket (the device first receives `revoked`), invalidates
-the credential, revokes every share of the device, and removes it from future
-listings and from grantees' shared-device lists. `404` if it does not belong to
-this account.
+`204`. Closes the live socket (the device first receives `revoked` with reason
+`"device was revoked"`), invalidates the credential, revokes every share of the
+device, and removes it from future listings and from grantees' shared-device
+lists. `404` if the id is malformed or does not belong to this account.
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE_URL/api/v1/devices/$DEVICE_ID" \
+  -H "authorization: Bearer $TOKEN"
+```
 
 ### `POST /devices/{id}/rotate`
 
-Replaces the credential and disconnects the device so it must re-authenticate.
+Auth: user access token. No request body.
+
+Response `200`:
 
 ```json
-{ "device": { "id": "dev_…", "…": "…" }, "credential": "airport_dev_…" }
+{ "device": { "id": "dev_…", "name": "Laptop", "platform": "macos-arm64", "publicKey": null, "online": false, "createdAt": "2026-01-01T00:00:00Z", "lastSeenAt": "2026-01-01T00:05:00Z" }, "credential": "airport_dev_…" }
 ```
+
+The new credential is shown once. Side effect: the live socket receives `revoked`
+with reason `"device credential was rotated"` and is then closed, so the device
+must re-authenticate with the new credential. See
+[protocol.md](protocol.md#revoked).
+
+Errors: `401` missing or stale token, `404` unknown id or not owned by the caller.
 
 ## Grants
 
 ### `POST /grants`
 
-```json
-{
-  "deviceId": "dev_…",
-  "granteeEmail": "friend@example.com",
-  "label": "chat only",
-  "allowedEvents": ["chat.*"]
-}
-```
+Auth: user access token. Shares one of your devices with another account.
 
-`201`:
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `deviceId` | string | yes | Must be one of your active devices |
+| `granteeEmail` | string | yes | Normalised like a login email; must be an existing account |
+| `label` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
+| `allowedEvents` | string[] | yes | 1–20 patterns |
+
+Response `201`:
 
 ```json
 {
   "id": "grant_…", "deviceId": "dev_…", "deviceName": "Workstation",
   "granteeEmail": "friend@example.com", "label": "chat only",
-  "allowedEvents": ["chat.*"], "createdAt": "…"
+  "allowedEvents": ["chat.*"], "createdAt": "2026-01-01T00:00:00Z"
 }
 ```
-
-- `400` invalid email or pattern, or granting to yourself.
-- `404` unknown device (or not yours), or unknown grantee.
-- `409` an active grant already exists for this pair.
-- `429` too many grant requests from this account in the last minute.
 
 `allowedEvents` is required: omitting it (or sending `null`) is a `400`, so a
 client cannot create a full-access share by forgetting the field. Patterns: `*`,
 an exact event, or a prefix ending in `*`.
 
+Errors:
+
+| Status | When |
+| --- | --- |
+| 400 | Invalid email, self-grant, missing/empty `allowedEvents`, more than 20 patterns, or an invalid pattern |
+| 404 | Unknown device, a device that is not yours, or no account with that email |
+| 409 | An active grant already exists for this device and grantee |
+| 429 | Over this account's per-minute budget |
+
+```bash
+export GRANT_ID=$(curl -s -X POST "$BASE_URL/api/v1/grants" \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"deviceId":"'"$DEVICE_ID"'","granteeEmail":"friend@example.com","allowedEvents":["chat.*"]}' \
+  | jq -r .id)
+```
+
 ### `GET /grants`
+
+Response `200`:
 
 ```json
 { "owned": [ … ], "received": [ … ] }
 ```
 
-Owned grants include `granteeEmail`; received grants do not include the owner's
-email, only the device name and label.
+Both lists carry `id`, `deviceId`, `deviceName`, `label`, `allowedEvents`, and
+`createdAt`. Owned grants also carry `granteeEmail`; received grants do not
+include the owner's email. `label` is nullable. Received grants are filtered to
+non-revoked devices, matching `GET /devices/shared`.
 
 ### `DELETE /grants/{id}`
 
-`204`. Either the owner or the grantee may revoke. A stranger gets `404`.
+`204`. Either the owner or the grantee may revoke. A stranger gets `404`, so the
+id's existence is not confirmed.
+
+Side effect: every live client connection of the grantee receives `grant.revoked`
+(`grantId`, `deviceId`, `at`) so an open socket learns the share is gone instead
+of failing on its next send. See [protocol.md](protocol.md#grantrevoked). Queued
+messages sent under that grant are dropped.
 
 ## Tickets
 
 ### `POST /tickets`
 
-```json
-{ "kind": "client" }
-```
+Auth: user access token **or** device credential.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `kind` | string | no | `client` (default) or `device` |
 
 - A user access token may request `client` tickets.
-- A device credential may request `device` tickets (and `client` tickets).
+- A device credential may request **only** `device` tickets; asking for `client`
+  is `403`. A client ticket is user-scoped and would survive device revocation.
+- A user access token asking for `device` is also `403`.
 
-`201`:
+Response `201`:
 
 ```json
 {
@@ -267,11 +458,31 @@ email, only the device name and label.
 }
 ```
 
-`url` is absolute only when `AIRPORT_PUBLIC_URL` is configured. Tickets are
-single-use and expire after 90 seconds (default). The ticket is a URL parameter,
-which is safe precisely because it is short-lived and single-use; the device
-credential never is. `429` is returned when the account mints tickets faster
-than `AIRPORT_AUTH_ATTEMPTS_PER_MINUTE`.
+`url` is `null` unless `AIRPORT_PUBLIC_URL` is configured. Tickets are single-use
+and expire after 90 seconds (`AIRPORT_TICKET_TTL_SECS`). The ticket is a URL
+parameter, which is safe precisely because it is short-lived and single-use; the
+device credential never is.
+
+Errors:
+
+| Status | When |
+| --- | --- |
+| 400 | `kind` is not `client` or `device` |
+| 401 | Missing or invalid credential, or the device is no longer authorized |
+| 403 | The credential may not mint that kind of ticket |
+| 429 | Over the ticket budget (`AIRPORT_TICKET_ATTEMPTS_PER_MINUTE`, default 80) or the account connection cap |
+
+```bash
+export TICKET=$(curl -s -X POST "$BASE_URL/api/v1/tickets" \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"kind":"client"}' | jq -r .ticket)
+```
+
+## WebSocket upgrade
+
+### `GET /v1/connect`
+
+Query parameter `ticket`. See [protocol.md](protocol.md) for the frames.
 
 The account's connection cap is enforced again when the socket is established,
 not only when a ticket is minted: a burst of tickets cannot exceed the limit. A
@@ -282,20 +493,47 @@ When `AIRPORT_TRUSTED_ORIGINS` is configured, a browser `Origin` header on the
 upgrade must match one of the listed origins. The check runs before the ticket is
 consumed, and clients that send no `Origin` (native apps, servers) are allowed.
 
+| Status | When |
+| --- | --- |
+| 401 | Missing ticket, ticket shorter than 20 or longer than 256 characters, consumed or expired ticket, revoked device, or disabled account |
+| 403 | `Origin` not in `AIRPORT_TRUSTED_ORIGINS` |
+| 429 | Over the per-IP connect budget (`AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE`, default 600) |
+
+Both the `403` and the `429` are answered before the ticket is consumed, so a
+refused attempt never spends a ticket.
+
+```bash
+# Requires a client that speaks the protocol; this only shows the URL shape.
+echo "$BASE_URL/v1/connect?ticket=$TICKET"
+```
+
 ## Rate limits
 
-- `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, and
-  `/devices/pair`: per client IP, minute window
-  (`AIRPORT_AUTH_ATTEMPTS_PER_MINUTE`).
-- `POST /devices/pairing`, `POST /grants`, and `POST /tickets`: per account,
-  minute window. Grant creation accepts an email address, so throttling it
-  prevents the endpoint from becoming an address-enumeration oracle; ticket
-  throttling keeps a caller from filling the database with unused credentials.
-- `/tickets` and the WebSocket handshake: per account connection cap, in addition
-  to the ticket rate limit.
-- `GET /v1/connect`: per client IP, minute window
-  (`AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE`, default 600). The check runs before
-  the ticket is consumed, so a refused attempt never spends a ticket; the
-  handshake is answered with `429`.
-- WebSocket messages: per connection token bucket; exceeding it returns
-  `rate_limited` without closing the socket.
+All windows are one minute.
+
+| Scope | Budget | Variable |
+| --- | --- | --- |
+| `POST /auth/register` | per client IP **and** per normalised email | `AIRPORT_AUTH_ATTEMPTS_PER_MINUTE` (default 10) |
+| `POST /auth/login`, `/auth/refresh`, `/auth/logout`, `/devices/pair` | per client IP | `AIRPORT_AUTH_ATTEMPTS_PER_MINUTE` (default 10) |
+| `POST /devices/pairing`, `POST /grants` | per account | `AIRPORT_AUTH_ATTEMPTS_PER_MINUTE` (default 10) |
+| `POST /tickets` | per device for a device credential, per account otherwise | `AIRPORT_TICKET_ATTEMPTS_PER_MINUTE` (default 80) |
+| `GET /v1/connect` | per client IP | `AIRPORT_CONNECT_ATTEMPTS_PER_MINUTE` (default 600) |
+| WebSocket frames | per connection token bucket, 20/s burst 40 | `AIRPORT_MESSAGES_PER_SECOND`, `AIRPORT_MESSAGE_BURST` |
+| WebSocket acks | per connection token bucket, 80/s burst 160 | four times the message budget |
+
+Notes:
+
+- The ticket budget has its own variable and defaults to four times
+  `AIRPORT_MAX_CONNECTIONS_PER_USER`, so a reconnect storm does not starve the
+  rest of the account. It is not the login budget.
+- Keying tickets per device means a device does not consume its owner's browser
+  budget.
+- Grant creation accepts an email address, so throttling it prevents the endpoint
+  from becoming an address-enumeration oracle.
+- `/tickets` and the WebSocket handshake both enforce the account connection cap,
+  in addition to the ticket rate limit.
+- The client IP is the socket address unless `AIRPORT_TRUST_PROXY=true`, in which
+  case the rightmost `X-Forwarded-For` entry is used.
+- Exceeding a WebSocket frame budget returns a non-fatal `rate_limited` without
+  closing the socket; exceeding the ack budget returns `slow_down`. See
+  [protocol.md](protocol.md#error).
