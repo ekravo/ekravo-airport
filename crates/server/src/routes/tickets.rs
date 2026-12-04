@@ -39,13 +39,18 @@ pub async fn create(
     actor: Actor,
     ApiJson(request): ApiJson<TicketRequest>,
 ) -> Result<(StatusCode, Json<TicketResponse>), ApiError> {
-    // A ticket is a database row and a single-use credential. Without a rate
-    // limit an authenticated caller can mint them without bound while staying
-    // under the live-connection cap; cleanup only runs hourly.
-    if !state.http_limits.check(
-        &format!("ticket:{}", actor.user_id()),
-        state.config.auth_attempts_per_minute,
-    ) {
+    // Tickets have their own budget. Sharing the login budget meant a restart
+    // storm spent it on reconnects, and one chatty device starved its owner.
+    // Key by device when the credential identifies one, so devices do not
+    // compete with each other or with the account's browser sessions.
+    let ticket_key = match actor.device_id() {
+        Some(device_id) => format!("ticket:device:{device_id}"),
+        None => format!("ticket:user:{}", actor.user_id()),
+    };
+    if !state
+        .http_limits
+        .check(&ticket_key, state.config.ticket_attempts_per_minute)
+    {
         return Err(ApiError::too_many_requests(
             "too many connection tickets requested; try again shortly",
         ));

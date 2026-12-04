@@ -278,6 +278,17 @@ fight for the identity.
 { "v": 1, "type": "replaced" }
 ```
 
+### `grant.revoked`
+
+A share that let this device send to the mailbox has been revoked. Sent to the
+grantee's live connections so a client can stop offering the device without
+waiting for its next send to fail. Clients that do not know this frame type
+ignore it.
+
+```json
+{ "v": 1, "type": "grant.revoked", "grant_id": "gr_…", "device_id": "dev_…", "at": 1770000000 }
+```
+
 ## Authorization rules
 
 | Sender | Target | Rule |

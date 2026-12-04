@@ -36,7 +36,7 @@ pub use message::{
     TargetKind,
 };
 pub use server::{
-    AckReceipt, ConnectionKind, DeliveredFrame, ErrorFrame, Limits, MessageOrigin, PongFrame,
-    PresenceFrame, PresenceStatus, ReceiptStatus, RelayedMessage, ReplacedFrame, RevokedFrame,
-    WelcomeFrame,
+    AckReceipt, ConnectionKind, DeliveredFrame, ErrorFrame, GrantRevokedFrame, Limits,
+    MessageOrigin, PongFrame, PresenceFrame, PresenceStatus, ReceiptStatus, RelayedMessage,
+    ReplacedFrame, RevokedFrame, WelcomeFrame,
 };

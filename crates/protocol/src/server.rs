@@ -352,3 +352,29 @@ impl Default for ReplacedFrame {
         Self::new()
     }
 }
+
+/// A share grant was revoked while the grantee was connected. The device is no
+/// longer reachable through that grant; queued messages sent under it are
+/// dropped by the server rather than delivered after the share is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantRevokedFrame {
+    pub v: u32,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub grant_id: String,
+    pub device_id: String,
+    pub at: i64,
+}
+
+impl GrantRevokedFrame {
+    pub fn new(grant_id: impl Into<String>, device_id: impl Into<String>, at: i64) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            kind: "grant.revoked".into(),
+            grant_id: grant_id.into(),
+            device_id: device_id.into(),
+            at,
+        }
+    }
+}

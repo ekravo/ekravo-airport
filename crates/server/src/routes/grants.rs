@@ -9,7 +9,7 @@ use crate::error::{is_unique_violation, ApiError};
 use crate::extract::{ApiJson, AuthUser};
 use crate::routes::auth::normalize_email;
 use crate::state::AppState;
-use crate::store::{self, GrantRow};
+use crate::store::{self, GrantRow, StoreError};
 use crate::util::{iso, new_id, now_secs};
 
 #[derive(Debug, Deserialize)]
@@ -141,12 +141,14 @@ pub async fn create(
         revoked_at: None,
     };
     if let Err(error) = store::create_grant(&state.pool, &grant).await {
-        if is_unique_violation(&error) {
-            return Err(ApiError::conflict(
-                "that account already has access to this device",
-            ));
+        match &error {
+            StoreError::Sqlx(error) if is_unique_violation(error) => {
+                return Err(ApiError::conflict(
+                    "that account already has access to this device",
+                ));
+            }
+            _ => return Err(error.into()),
         }
-        return Err(error.into());
     }
 
     tracing::info!(owner = %user_id, device_id = %device.id, "share grant created");
@@ -195,6 +197,12 @@ pub async fn list(
         let Some(device) = store::device_by_id(&state.pool, &grant.device_id).await? else {
             continue;
         };
+        // A grant row can outlive its device when it was created before a
+        // cascade, or when an older database still holds one. `devices::shared`
+        // already hides those, so the received list must agree.
+        if device.revoked_at.is_some() {
+            continue;
+        }
         let allowed_events = patterns_of(&grant);
         received.push(ReceivedGrantDto {
             id: grant.id,
@@ -223,6 +231,18 @@ pub async fn revoke(
         return Err(ApiError::not_found("grant not found"));
     }
     store::revoke_grant(&state.pool, &grant_id).await?;
+    // The grantee may still have the device open. Tell every one of its live
+    // client connections that the share is gone instead of waiting for the next
+    // send to fail with `forbidden`.
+    if let Ok(text) = airport_protocol::encode_frame(&airport_protocol::GrantRevokedFrame::new(
+        grant_id.clone(),
+        grant.device_id.clone(),
+        now_secs(),
+    )) {
+        state
+            .registry
+            .broadcast_clients(&grant.grantee_user_id, &text, None);
+    }
     tracing::info!(user_id = %user_id, grant_id = %grant_id, "grant revoked");
     Ok(StatusCode::NO_CONTENT)
 }
