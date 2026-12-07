@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use airport_server::db;
+use base64::Engine;
 use airport_server::store::{
     self, CreateDeviceOutcome, CreateUserOutcome, DeviceRow, InsertOutcome, NewMessage,
-    RetentionCounters, StoreError,
+    RetentionCounters, RotateKeyOutcome, StoreError,
 };
 
 struct TempDatabase {
@@ -825,6 +826,96 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
         1,
         "a no-op revoke must not delete mail queued under the newer grant"
     );
+
+    pool.close().await;
+}
+
+/// Two rotations that both read the same key must not both win. The
+/// compare-and-swap on `public_key` inside `BEGIN IMMEDIATE` lets exactly one
+/// writer replace it; every other caller sees the winner's key and conflicts
+/// instead of overwriting it. The device id is unchanged, so nothing keyed to it
+/// is orphaned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_key_rotations_replace_the_key_exactly_once() {
+    use airport_server::crypto::public_key_fingerprint;
+
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 8).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+
+    store::create_user(&pool, "usr_rotate", "rotate@example.com", "hash", None)
+        .await
+        .expect("user");
+    let old_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let new_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    store::create_device(
+        &pool,
+        &DeviceRow {
+            id: "dev_rotate".to_string(),
+            user_id: "usr_rotate".to_string(),
+            name: "Rotating device".to_string(),
+            platform: Some("test".to_string()),
+            public_key: Some(old_key.clone()),
+            credential_hash: "hash".to_string(),
+            credential_prefix: "prefix".to_string(),
+            created_at: 1,
+            last_seen_at: None,
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("device");
+
+    let expected = public_key_fingerprint(&old_key);
+    let barrier = Arc::new(tokio::sync::Barrier::new(9));
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let pool = pool.clone();
+        let barrier = Arc::clone(&barrier);
+        let new_key = new_key.clone();
+        let expected = expected.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store::rotate_device_key(
+                &pool,
+                "usr_rotate",
+                "dev_rotate",
+                &new_key,
+                Some(&expected),
+                None,
+                &format!("aud_race_{index}"),
+            )
+            .await
+            .expect("rotation")
+        }));
+    }
+    barrier.wait().await;
+
+    let mut rotated = 0;
+    let mut conflicts = 0;
+    for task in tasks {
+        match task.await.expect("rotation task") {
+            RotateKeyOutcome::Rotated(_) => rotated += 1,
+            RotateKeyOutcome::Conflict => conflicts += 1,
+            RotateKeyOutcome::NotFound => panic!("the device must still exist"),
+        }
+    }
+    assert_eq!(rotated, 1, "exactly one rotation may win");
+    assert_eq!(conflicts, 7, "every stale caller must be told it lost");
+
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT public_key FROM devices WHERE id = 'dev_rotate'")
+            .fetch_one(&pool)
+            .await
+            .expect("stored key");
+    assert_eq!(stored.as_deref(), Some(new_key.as_str()));
+
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE device_id = 'dev_rotate'")
+            .fetch_one(&pool)
+            .await
+            .expect("audit rows");
+    assert_eq!(events, 1, "a losing rotation must not write an audit row");
 
     pool.close().await;
 }

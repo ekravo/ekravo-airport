@@ -72,6 +72,18 @@ pub struct GrantRow {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AuditEventRow {
+    pub id: String,
+    pub user_id: String,
+    pub device_id: Option<String>,
+    pub event: String,
+    pub actor_device_id: Option<String>,
+    pub old_fingerprint: Option<String>,
+    pub new_fingerprint: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MessageRow {
     pub id: String,
     pub target_device_id: String,
@@ -615,6 +627,139 @@ pub async fn rotate_device_credential(
         .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Result of a conditional device-key update.
+pub enum RotateKeyOutcome {
+    /// The key and its audit row were written in one transaction.
+    Rotated(AuditEventRow),
+    /// The device does not exist, is revoked, or belongs to another account.
+    NotFound,
+    /// The caller's `expected_fingerprint` no longer describes the stored key.
+    Conflict,
+}
+
+/// Replace a device's long-term public key without changing its `deviceId`.
+///
+/// Grants and queued mailbox rows reference `devices.id`, so leaving the id
+/// alone is what keeps them attached; there is nothing to migrate. The write is
+/// a compare-and-swap on `public_key`: the caller names the key it is replacing
+/// (by fingerprint) and the `UPDATE` only matches while that key is still the
+/// stored one. `BEGIN IMMEDIATE` serializes writers, so two rotations cannot
+/// both observe the old key and then overwrite each other; the loser sees the
+/// winner's key and returns [`RotateKeyOutcome::Conflict`].
+///
+/// The audit row is inserted in the same transaction, so a rotation can never be
+/// committed without its record. `user_id` is the account that owns the device;
+/// `actor_device_id` is set when the request was authenticated with the device's
+/// own credential rather than the owner's access token.
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_device_key(
+    pool: &SqlitePool,
+    owner_user_id: &str,
+    device_id: &str,
+    new_public_key: &str,
+    expected_fingerprint: Option<&str>,
+    actor_device_id: Option<&str>,
+    audit_id: &str,
+) -> Result<RotateKeyOutcome, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current_key: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT public_key FROM devices
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .bind(owner_user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(current_key) = current_key else {
+        tx.rollback().await?;
+        return Ok(RotateKeyOutcome::NotFound);
+    };
+
+    // A device that was paired without a key has no fingerprint to name, so the
+    // only accepted precondition is the absence of one. Every other case must
+    // name the fingerprint the caller last saw.
+    let expected_matches = match (current_key.as_deref(), expected_fingerprint) {
+        (None, None) => true,
+        (Some(current), Some(expected)) => crate::crypto::fingerprints_match(
+            &crate::crypto::public_key_fingerprint(current),
+            expected,
+        ),
+        _ => false,
+    };
+    if !expected_matches {
+        tx.rollback().await?;
+        return Ok(RotateKeyOutcome::Conflict);
+    }
+
+    let old_fingerprint = current_key
+        .as_deref()
+        .map(crate::crypto::public_key_fingerprint);
+    let new_fingerprint = crate::crypto::public_key_fingerprint(new_public_key);
+
+    // `IS ?` rather than `= ?` so the same statement handles a device whose
+    // previous key was NULL. This is the compare-and-swap: only the writer that
+    // still sees the key it read may update the row.
+    let result = sqlx::query(
+        "UPDATE devices SET public_key = ?
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND public_key IS ?",
+    )
+    .bind(new_public_key)
+    .bind(device_id)
+    .bind(owner_user_id)
+    .bind(current_key.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(RotateKeyOutcome::Conflict);
+    }
+
+    let event = AuditEventRow {
+        id: audit_id.to_string(),
+        user_id: owner_user_id.to_string(),
+        device_id: Some(device_id.to_string()),
+        event: "device.key_rotated".to_string(),
+        actor_device_id: actor_device_id.map(str::to_string),
+        old_fingerprint,
+        new_fingerprint: Some(new_fingerprint),
+        created_at: now_secs(),
+    };
+    sqlx::query(
+        "INSERT INTO audit_events
+         (id, user_id, device_id, event, actor_device_id, old_fingerprint,
+          new_fingerprint, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&event.id)
+    .bind(&event.user_id)
+    .bind(&event.device_id)
+    .bind(&event.event)
+    .bind(&event.actor_device_id)
+    .bind(&event.old_fingerprint)
+    .bind(&event.new_fingerprint)
+    .bind(event.created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(RotateKeyOutcome::Rotated(event))
+}
+
+/// Audit trail for one device, oldest first. Used by tests and operators; the
+/// HTTP API does not expose it yet.
+pub async fn audit_events_for_device(
+    pool: &SqlitePool,
+    device_id: &str,
+) -> Result<Vec<AuditEventRow>, sqlx::Error> {
+    sqlx::query_as::<_, AuditEventRow>(
+        "SELECT * FROM audit_events WHERE device_id = ? ORDER BY created_at, id",
+    )
+    .bind(device_id)
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn touch_device(pool: &SqlitePool, device_id: &str) -> Result<(), sqlx::Error> {

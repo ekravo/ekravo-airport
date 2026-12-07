@@ -67,6 +67,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/devices/shared", get(devices::shared))
         .route("/devices/{device_id}", delete(devices::revoke))
         .route("/devices/{device_id}/rotate", post(devices::rotate))
+        .route("/devices/{device_id}/rotate-key", post(devices::rotate_key))
         .route("/grants", get(grants::list).post(grants::create))
         .route("/grants/{grant_id}", delete(grants::revoke))
         .route("/tickets", post(tickets::create))

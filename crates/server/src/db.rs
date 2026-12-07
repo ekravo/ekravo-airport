@@ -76,7 +76,7 @@ fn create_parent_directory(url: &str) -> anyhow::Result<()> {
 }
 
 /// Current schema revision, recorded in SQLite's `user_version`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Bring the database up to `SCHEMA_VERSION`.
 ///
@@ -163,7 +163,11 @@ async fn baseline_tables_exist(tx: &mut sqlx::SqliteConnection) -> anyhow::Resul
 
 /// Ordered schema steps. Each entry takes a database at `target - 1` to
 /// `target`; the loop skips steps the database has already run.
-const MIGRATIONS: &[(i64, &str)] = &[(2, MIGRATION_V2), (3, MIGRATION_V3)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+];
 
 /// Schema version 1: the original table set. Statements are idempotent, so this
 /// runs on every migration and adds anything a v1 database is missing.
@@ -378,6 +382,33 @@ CREATE INDEX IF NOT EXISTS dead_letter_dropped_at ON dead_letter(dropped_at);
 CREATE INDEX IF NOT EXISTS dead_letter_device ON dead_letter(target_device_id, dropped_at);
 "#;
 
+/// Schema version 4.
+///
+/// `audit_events` records security-relevant device lifecycle changes that must
+/// outlive the device itself. Key rotation is the first producer: it records who
+/// rotated a key, when, and the fingerprints before and after, so a peer that
+/// sees a changed fingerprint can trace it to an authorized action instead of a
+/// suspected relay substitution.
+///
+/// Deliberately no foreign key, for the same reason as `dead_letter`: the trail
+/// must survive the device and its account being deleted. `device_id` is the
+/// stable identifier that grants and mailbox rows also use, so an audit row can
+/// be joined back to them for as long as they exist.
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS audit_events (
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL,
+    device_id       TEXT,
+    event           TEXT NOT NULL,
+    actor_device_id TEXT,
+    old_fingerprint TEXT,
+    new_fingerprint TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_events_device ON audit_events(device_id, created_at);
+CREATE INDEX IF NOT EXISTS audit_events_user ON audit_events(user_id, created_at);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +606,12 @@ mod tests {
                 .await
                 .expect("indexes");
         assert!(indexes.contains(&"messages_idempotency".to_string()));
+        assert!(
+            columns_of(&pool, "audit_events")
+                .await
+                .contains(&"new_fingerprint".to_string()),
+            "a fresh database must have the audit trail"
+        );
     }
 
     #[tokio::test]
@@ -620,6 +657,12 @@ mod tests {
                 .await
                 .contains(&"dropped_at".to_string()),
             "the upgrade must create the dead-letter table"
+        );
+        assert!(
+            columns_of(&pool, "audit_events")
+                .await
+                .contains(&"old_fingerprint".to_string()),
+            "the upgrade must create the audit trail"
         );
 
         insert_second_recipient(&pool)

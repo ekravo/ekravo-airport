@@ -63,6 +63,7 @@ Unix seconds.
 | GET | [`/api/v1/devices/shared`](#get-devicesshared) | user |
 | DELETE | [`/api/v1/devices/{id}`](#delete-devicesid) | user |
 | POST | [`/api/v1/devices/{id}/rotate`](#post-devicesidrotate) | user |
+| POST | [`/api/v1/devices/{id}/rotate-key`](#post-devicesidrotate-key) | user or device |
 | GET | [`/api/v1/grants`](#get-grants) | user |
 | POST | [`/api/v1/grants`](#post-grants) | user |
 | DELETE | [`/api/v1/grants/{id}`](#delete-grantsid) | user (owner or grantee) |
@@ -408,6 +409,58 @@ must re-authenticate with the new credential. See
 [protocol.md](protocol.md#revoked).
 
 Errors: `401` missing or stale token, `404` unknown id or not owned by the caller.
+
+### `POST /devices/{id}/rotate-key`
+
+Auth: a user access token, or the credential of the device named in the path. A
+device credential may rotate only its own key.
+
+Replaces the device's long-term public key **in place**. The `deviceId` does not
+change, so every grant and queued mailbox row stays attached to the device;
+re-pairing is no longer the only way to change a key.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `publicKey` | string | yes | Base64 of exactly 32 non-zero X25519 bytes |
+| `expectedFingerprint` | string | yes, unless the device has no key | The `publicKeyFingerprint` the caller last saw; compared ignoring case and whitespace |
+
+Response `200`:
+
+```json
+{
+  "device": { "id": "dev_…", "name": "Laptop", "platform": "macos-arm64", "publicKey": "…", "publicKeyFingerprint": "…", "online": false, "createdAt": "2026-01-01T00:00:00Z", "lastSeenAt": null },
+  "auditEventId": "aud_…"
+}
+```
+
+`expectedFingerprint` is a compare-and-swap precondition. The update only applies
+while the stored `public_key` still matches it, so two concurrent rotations
+cannot both win: the loser gets `409 conflict` and the stored key is left
+touched by the winner only. Re-read the device (`GET /devices`) and retry with
+the new fingerprint.
+
+Side effects: the live socket receives `revoked` with reason
+`"device key was rotated"` and is closed, so the device reconnects and sends a
+`hello` bound to the new key. An `audit_events` row records the acting account,
+the device, the time, and the old and new fingerprints. The credential is not
+changed; use [`POST /devices/{id}/rotate`](#post-devicesidrotate) for that.
+
+Errors: `400` invalid `publicKey`; `401` missing, malformed, or stale
+credential; `403` a device credential for a different device; `404` unknown id or
+not owned by the caller; `409` stale `expectedFingerprint` (a concurrent rotation
+won).
+
+Peers pin the old fingerprint, and the `deviceId` keeps its identity across a
+rotation, so a peer refuses the new key with `peer_key_changed` until the user
+confirms the new fingerprint out of band and re-pins it. See
+[security.md](security.md#key-changes).
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/devices/$DEVICE_ID/rotate-key" \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"publicKey":"…","expectedFingerprint":"ebba d97f 4787 55d9 …"}'
+```
 
 ## Grants
 

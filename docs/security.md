@@ -131,14 +131,24 @@ it with the one the client shows.
 The fingerprint is only useful because the endpoints pin it: see
 [Peer key pinning](#peer-key-pinning-tofu).
 
-There is no key-rotation endpoint. `POST /devices/pair` writes `public_key` only
-when the device is created, and rotating a device credential does not touch the
-key. A device whose local key no longer matches — a regenerated keystore, a
-restored backup, or a client that never persisted its identity — is disconnected
-on every connect until it re-pairs. Re-pairing mints a **new** `deviceId`, so
-every grant and every queued mailbox row for the old id is orphaned and the
-grantee must be granted access to the new id. Plan for this before shipping a
-client that can lose its identity.
+A device's key can be replaced without re-pairing.
+`POST /devices/{id}/rotate-key` updates `public_key` and its fingerprint on the
+same `deviceId`, so every grant and queued mailbox row stays attached. It
+requires the owner's access token or the device's own credential, validates the
+new key, and takes the fingerprint the caller last saw as a compare-and-swap
+precondition. A concurrent rotation that is working from a stale fingerprint
+fails with `409` instead of overwriting the winner. Each successful rotation
+writes an `audit_events` row with the acting account, the device, the time, and
+the old and new fingerprints, so a key change can be distinguished from a relay
+substitution after the fact.
+
+Rotation is still visible to every peer. Pins are keyed by `deviceId`, and a
+`deviceId` keeps its identity across a rotation, so a peer that pinned the old
+key refuses the new one with `peer_key_changed` until the user confirms the new
+fingerprint out of band and re-pins it. Rotation therefore fixes the server side
+of a lost or compromised key without silently extending trust: re-pairing is no
+longer required to change the key, and no peer accepts the new key without an
+out-of-band fingerprint check.
 
 ## Transport
 
@@ -290,11 +300,13 @@ used for a peer and refuses a different one afterwards:
   (`peer_fingerprint_mismatch`) and check `recipientFingerprint` against the
   local key (`recipient_key_mismatch`).
 
-**Re-pairing is the only way to accept a changed key.** `airport-device logout`
-removes the config, and with it every pin; `pinPeerKey` is the SDK equivalent and
-must be called only after the user confirms the new fingerprint out of band.
-There is no "trust anyway" path, because that would hand the decision back to the
-relay.
+**A changed key is accepted only by re-pinning it out of band.** `airport-device
+logout` removes the config, and with it every pin; `pinPeerKey` is the SDK
+equivalent and must be called only after the user confirms the new fingerprint
+out of band. A server-side key rotation (see [Key changes](#key-changes)) does
+not bypass this: the `deviceId` is unchanged, so the old pin still applies and
+the peer keeps refusing the new key until the user re-pins it. There is no
+"trust anyway" path, because that would hand the decision back to the relay.
 
 - Plaintext mode exists for compatibility and debugging. Set
   `AIRPORT_REQUIRE_E2EE=true` to refuse unencrypted application messages. This

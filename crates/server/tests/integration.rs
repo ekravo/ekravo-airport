@@ -11,7 +11,7 @@ use airport_server::config::Config;
 use airport_server::db;
 use airport_server::routes;
 use airport_server::state::AppState;
-use airport_server::store::{self, GrantRow, MAX_LIVE_REFRESH_TOKENS};
+use airport_server::store::{self, GrantRow, NewMessage, MAX_LIVE_REFRESH_TOKENS};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -2714,4 +2714,377 @@ async fn acknowledgements_move_the_queue_depth_and_the_latency_histogram() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// --- Device key rotation (A5) -----------------------------------------------
+
+fn x25519_key(byte: u8) -> String {
+    base64::engine::general_purpose::STANDARD.encode([byte; 32])
+}
+
+fn key_fingerprint(key: &str) -> String {
+    airport_server::crypto::public_key_fingerprint(key)
+}
+
+async fn rotate_key(
+    server: &TestServer,
+    device_id: &str,
+    public_key: &str,
+    expected_fingerprint: Option<&str>,
+    token: Option<&str>,
+) -> (u16, Value) {
+    let mut body = json!({ "publicKey": public_key });
+    if let Some(fingerprint) = expected_fingerprint {
+        body["expectedFingerprint"] = json!(fingerprint);
+    }
+    post(
+        server,
+        &format!("/api/v1/devices/{device_id}/rotate-key"),
+        body,
+        token,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rotating_a_device_key_updates_the_same_device_in_place() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "rotate-key@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, _) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "key rotation failed: {body}");
+    assert_eq!(
+        body["device"]["id"], device_id,
+        "the deviceId must not change"
+    );
+    assert_eq!(body["device"]["publicKey"], new_key);
+    assert_eq!(
+        body["device"]["publicKeyFingerprint"],
+        key_fingerprint(&new_key)
+    );
+    assert!(
+        body["auditEventId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("aud_")),
+        "the response must name the audit row: {body}"
+    );
+
+    // The listing resolves the same row with the new fingerprint, not a second
+    // device that would have orphaned every grant.
+    let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200, "device list failed: {list}");
+    let devices = list["devices"].as_array().expect("devices");
+    assert_eq!(
+        devices.len(),
+        1,
+        "rotation must not mint a new device: {list}"
+    );
+    assert_eq!(devices[0]["id"], device_id);
+    assert_eq!(
+        devices[0]["publicKeyFingerprint"],
+        key_fingerprint(&new_key)
+    );
+}
+
+#[tokio::test]
+async fn key_rotation_keeps_grants_and_queued_mail() {
+    let server = spawn().await;
+    let (owner, owner_id) = register(&server, "key-owner@example.com").await;
+    let (_guest, _) = register(&server, "key-guest@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, _) =
+        pair_device_with_key(&server, &owner, "Workstation", Some(&old_key)).await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "key-guest@example.com",
+            "label": "chat only",
+            "allowedEvents": ["chat.*"]
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "grant failed: {grant}");
+    let grant_id = grant["id"].as_str().expect("grant id").to_string();
+
+    let queued = store::insert_message(
+        &server.state.pool,
+        NewMessage {
+            id: "msg_key_rotation",
+            target_device_id: &device_id,
+            sender_key: "test",
+            sender_user_id: &owner_id,
+            sender_device_id: None,
+            sender_connection_id: None,
+            sender_public_key: None,
+            msg_id: "key-rotation-queued",
+            event: "chat.send",
+            content_type: "text",
+            payload: r#"{"text":"queued"}"#,
+            enc: None,
+            reply_to: None,
+            expires_at: None,
+            queue_limit: 10,
+        },
+    )
+    .await
+    .expect("queued message");
+    assert!(matches!(queued, store::InsertOutcome::Inserted(_)));
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 200, "key rotation failed: {body}");
+
+    // The grant still points at the same device id.
+    let (status, grants) = get(&server, "/api/v1/grants", Some(&owner)).await;
+    assert_eq!(status, 200, "grant list failed: {grants}");
+    let grants = grants["owned"].as_array().expect("owned grants");
+    assert_eq!(
+        grants.len(),
+        1,
+        "the grant must survive rotation: {grants:?}"
+    );
+    assert_eq!(grants[0]["id"], grant_id);
+    assert_eq!(grants[0]["deviceId"], device_id);
+
+    // The queued row still belongs to the device and is still deliverable.
+    let pending = store::pending_messages(&server.state.pool, &device_id, 10)
+        .await
+        .expect("pending messages");
+    assert_eq!(pending.len(), 1, "queued mail must survive rotation");
+    assert_eq!(pending[0].msg_id, "key-rotation-queued");
+    assert_eq!(pending[0].target_device_id, device_id);
+}
+
+#[tokio::test]
+async fn a_stale_key_fingerprint_is_rejected() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "stale-key@example.com").await;
+    let old_key = x25519_key(7);
+    let first_key = x25519_key(9);
+    let second_key = x25519_key(11);
+    let (device_id, _) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+    let old_fingerprint = key_fingerprint(&old_key);
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &first_key,
+        Some(&old_fingerprint),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "first rotation failed: {body}");
+
+    // A second caller that read the old fingerprint before the first rotation
+    // must not clobber the winner.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &second_key,
+        Some(&old_fingerprint),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 409, "a stale fingerprint must conflict: {body}");
+    assert_eq!(body["error"]["code"], "conflict");
+
+    let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["devices"][0]["publicKey"], first_key,
+        "the losing rotation must not overwrite the winner"
+    );
+
+    // Retrying from a fresh read succeeds.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &second_key,
+        Some(&key_fingerprint(&first_key)),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "retry after re-read failed: {body}");
+    assert_eq!(body["device"]["publicKey"], second_key);
+}
+
+#[tokio::test]
+async fn a_stale_device_credential_cannot_rotate_the_key() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "stale-credential@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    // The existing credential rotation replaces the credential and leaves the
+    // key alone, so the old credential is stale from that moment on.
+    let (status, rotated) = post(
+        &server,
+        &format!("/api/v1/devices/{device_id}/rotate"),
+        json!({}),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "credential rotation failed: {rotated}");
+    let new_credential = rotated["credential"].as_str().expect("new credential");
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&credential),
+    )
+    .await;
+    assert_eq!(status, 401, "a stale credential must be rejected: {body}");
+
+    // The current credential can rotate the device's own key.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(new_credential),
+    )
+    .await;
+    assert_eq!(status, 200, "the current credential must rotate: {body}");
+    assert_eq!(body["device"]["publicKey"], new_key);
+}
+
+#[tokio::test]
+async fn a_device_credential_cannot_rotate_another_devices_key() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "other-device@example.com").await;
+    let first_key = x25519_key(7);
+    let second_key = x25519_key(9);
+    let (_first, first_credential) =
+        pair_device_with_key(&server, &access, "First", Some(&first_key)).await;
+    let (second_id, _) =
+        pair_device_with_key(&server, &access, "Second", Some(&first_key)).await;
+
+    let (status, body) = rotate_key(
+        &server,
+        &second_id,
+        &second_key,
+        Some(&key_fingerprint(&first_key)),
+        Some(&first_credential),
+    )
+    .await;
+    assert_eq!(status, 403, "cross-device rotation must be refused: {body}");
+    assert_eq!(body["error"]["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn key_rotation_records_an_audit_event() {
+    let server = spawn().await;
+    let (access, user_id) = register(&server, "audit-key@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    // Rotate with the device credential so the audit row records the actor.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&credential),
+    )
+    .await;
+    assert_eq!(status, 200, "key rotation failed: {body}");
+    let audit_event_id = body["auditEventId"].as_str().expect("audit event id");
+
+    let events = store::audit_events_for_device(&server.state.pool, &device_id)
+        .await
+        .expect("audit events");
+    assert_eq!(events.len(), 1, "one rotation must write one audit row");
+    let event = &events[0];
+    assert_eq!(event.id, audit_event_id);
+    assert_eq!(event.event, "device.key_rotated");
+    assert_eq!(event.user_id, user_id, "who");
+    assert_eq!(event.device_id.as_deref(), Some(device_id.as_str()));
+    assert_eq!(event.actor_device_id.as_deref(), Some(device_id.as_str()));
+    assert_eq!(
+        event.old_fingerprint.as_deref(),
+        Some(key_fingerprint(&old_key).as_str())
+    );
+    assert_eq!(
+        event.new_fingerprint.as_deref(),
+        Some(key_fingerprint(&new_key).as_str())
+    );
+    assert!(event.created_at > 0, "when");
+}
+
+#[tokio::test]
+async fn key_rotation_requires_authentication_and_a_valid_key() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "auth-key@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, _) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "unauthenticated rotation must fail: {body}");
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        "not-a-key",
+        Some(&key_fingerprint(&old_key)),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 400, "an invalid key must be refused: {body}");
+
+    // A different account cannot rotate this device's key.
+    let (other, _) = register(&server, "not-owner@example.com").await;
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&other),
+    )
+    .await;
+    assert_eq!(status, 404, "another account must not see the device: {body}");
+
+    let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["devices"][0]["publicKey"], old_key,
+        "no failed call may write"
+    );
 }

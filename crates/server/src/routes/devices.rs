@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{new_device_credential, new_pairing_code, secret_prefix, sha256_hex};
 use crate::error::{is_unique_violation, ApiError};
-use crate::extract::{ApiJson, AuthUser};
+use crate::extract::{Actor, ApiJson, AuthUser};
 use crate::routes::client_ip;
 use crate::state::AppState;
 use crate::store::{self, DeviceRow};
@@ -92,6 +92,25 @@ pub struct PairResponse {
 pub struct RotateResponse {
     pub device: DeviceDto,
     pub credential: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateKeyRequest {
+    pub public_key: String,
+    /// The `publicKeyFingerprint` the caller last saw. Required unless the device
+    /// was paired without a key; it is the compare-and-swap precondition that
+    /// makes a concurrent rotation fail instead of silently clobbering the
+    /// winner.
+    pub expected_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateKeyResponse {
+    pub device: DeviceDto,
+    /// The `audit_events` row written with the key change.
+    pub audit_event_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -375,5 +394,85 @@ pub async fn rotate(
     Ok(Json(RotateResponse {
         device: device_dto(&state, &device),
         credential,
+    }))
+}
+
+/// Rotate a device's long-term public key in place.
+///
+/// The `deviceId` is deliberately not changed: grants and queued mailbox rows
+/// reference it, so re-pairing was the only way to change a key before this
+/// endpoint and it orphaned both. The credential is untouched, which keeps this
+/// independent of [`rotate`].
+///
+/// Auth is the owner's access token (the same credential [`rotate`] uses) or the
+/// device's own credential. A device credential may only rotate its own key, and
+/// a stale credential (one replaced by [`rotate`]) fails authentication before
+/// reaching the update.
+pub async fn rotate_key(
+    State(state): State<Arc<AppState>>,
+    actor: Actor,
+    Path(device_id): Path<String>,
+    ApiJson(request): ApiJson<RotateKeyRequest>,
+) -> Result<Json<RotateKeyResponse>, ApiError> {
+    if !device_id.starts_with("dev_") || device_id.len() > 64 {
+        return Err(ApiError::not_found("device not found"));
+    }
+    if let Actor::Device(device) = &actor {
+        if device.device_id != device_id {
+            return Err(ApiError::forbidden(
+                "a device credential can only rotate its own key",
+            ));
+        }
+    }
+    validate_public_key(&request.public_key)
+        .map_err(|error| ApiError::bad_request(format!("public key is invalid: {error}")))?;
+    let expected = request
+        .expected_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let audit_id = new_id("aud");
+    let event = match store::rotate_device_key(
+        &state.pool,
+        actor.user_id(),
+        &device_id,
+        &request.public_key,
+        expected,
+        actor.device_id(),
+        &audit_id,
+    )
+    .await?
+    {
+        store::RotateKeyOutcome::Rotated(event) => event,
+        store::RotateKeyOutcome::NotFound => {
+            return Err(ApiError::not_found("device not found"));
+        }
+        store::RotateKeyOutcome::Conflict => {
+            return Err(ApiError::conflict(
+                "the device key changed since it was read; re-read the device and retry",
+            ));
+        }
+    };
+
+    let device = store::device_by_id(&state.pool, &device_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("device not found"))?;
+    // The live socket was admitted against the old key. Close it so the device
+    // reconnects and sends a `hello` bound to the new one instead of continuing
+    // to receive mail under a key it no longer holds.
+    let frame = encode_frame(&RevokedFrame::new("device key was rotated")).ok();
+    disconnect_device(&state, &device_id, frame);
+    tracing::info!(
+        user_id = %actor.user_id(),
+        device_id = %device_id,
+        actor_device_id = ?actor.device_id(),
+        old_fingerprint = ?event.old_fingerprint,
+        new_fingerprint = ?event.new_fingerprint,
+        "device key rotated"
+    );
+    Ok(Json(RotateKeyResponse {
+        device: device_dto(&state, &device),
+        audit_event_id: event.id,
     }))
 }
