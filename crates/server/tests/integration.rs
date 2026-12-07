@@ -2235,6 +2235,7 @@ async fn a_grant_cannot_be_created_on_a_revoked_device() {
             device_id: device_id.clone(),
             owner_user_id: owner_id,
             grantee_user_id: guest_id,
+            owner_subject: "legacy-service".into(),
             label: None,
             allowed_events: "[\"*\"]".into(),
             created_at: 1,
@@ -2764,8 +2765,7 @@ async fn rotating_a_device_key_updates_the_same_device_in_place() {
     let (access, _) = register(&server, "rotate-key@example.com").await;
     let old_key = x25519_key(7);
     let new_key = x25519_key(9);
-    let (device_id, _) =
-        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+    let (device_id, _) = pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
 
     let (status, body) = rotate_key(
         &server,
@@ -2816,8 +2816,7 @@ async fn key_rotation_keeps_grants_and_queued_mail() {
     let (_guest, _) = register(&server, "key-guest@example.com").await;
     let old_key = x25519_key(7);
     let new_key = x25519_key(9);
-    let (device_id, _) =
-        pair_device_with_key(&server, &owner, "Workstation", Some(&old_key)).await;
+    let (device_id, _) = pair_device_with_key(&server, &owner, "Workstation", Some(&old_key)).await;
 
     let (status, grant) = post(
         &server,
@@ -2896,8 +2895,7 @@ async fn a_stale_key_fingerprint_is_rejected() {
     let old_key = x25519_key(7);
     let first_key = x25519_key(9);
     let second_key = x25519_key(11);
-    let (device_id, _) =
-        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+    let (device_id, _) = pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
     let old_fingerprint = key_fingerprint(&old_key);
 
     let (status, body) = rotate_key(
@@ -2995,8 +2993,7 @@ async fn a_device_credential_cannot_rotate_another_devices_key() {
     let second_key = x25519_key(9);
     let (_first, first_credential) =
         pair_device_with_key(&server, &access, "First", Some(&first_key)).await;
-    let (second_id, _) =
-        pair_device_with_key(&server, &access, "Second", Some(&first_key)).await;
+    let (second_id, _) = pair_device_with_key(&server, &access, "Second", Some(&first_key)).await;
 
     let (status, body) = rotate_key(
         &server,
@@ -3058,8 +3055,7 @@ async fn key_rotation_requires_authentication_and_a_valid_key() {
     let (access, _) = register(&server, "auth-key@example.com").await;
     let old_key = x25519_key(7);
     let new_key = x25519_key(9);
-    let (device_id, _) =
-        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+    let (device_id, _) = pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
 
     let (status, body) = rotate_key(
         &server,
@@ -3091,7 +3087,10 @@ async fn key_rotation_requires_authentication_and_a_valid_key() {
         Some(&other),
     )
     .await;
-    assert_eq!(status, 404, "another account must not see the device: {body}");
+    assert_eq!(
+        status, 404,
+        "another account must not see the device: {body}"
+    );
 
     let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
     assert_eq!(status, 200);
@@ -3201,7 +3200,12 @@ async fn a_grant_bound_to_an_audience_rejects_another_workload() {
     read_type(&mut other, "welcome").await;
     send_frame(
         &mut other,
-        message(&shared_device, "other-denied", "chat.send", r#"{"text":"hi"}"#),
+        message(
+            &shared_device,
+            "other-denied",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
     )
     .await;
     let error = read_type(&mut other, "error").await;
@@ -3213,7 +3217,12 @@ async fn a_grant_bound_to_an_audience_rejects_another_workload() {
     read_type(&mut client, "welcome").await;
     send_frame(
         &mut client,
-        message(&shared_device, "client-denied", "chat.send", r#"{"text":"hi"}"#),
+        message(
+            &shared_device,
+            "client-denied",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
     )
     .await;
     assert_eq!(
@@ -3252,7 +3261,12 @@ async fn a_grant_bound_to_a_workload_rejects_another_device() {
     read_type(&mut other, "welcome").await;
     send_frame(
         &mut other,
-        message(&shared_device, "wrong-workload", "chat.send", r#"{"text":"hi"}"#),
+        message(
+            &shared_device,
+            "wrong-workload",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
     )
     .await;
     assert_eq!(
@@ -3265,7 +3279,12 @@ async fn a_grant_bound_to_a_workload_rejects_another_device() {
     read_type(&mut bound, "welcome").await;
     send_frame(
         &mut bound,
-        message(&shared_device, "right-workload", "chat.send", r#"{"text":"hi"}"#),
+        message(
+            &shared_device,
+            "right-workload",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
     )
     .await;
     assert_eq!(read_type(&mut bound, "ack").await["status"], "queued");
@@ -3305,7 +3324,10 @@ async fn grant_binding_validation_rejects_bad_expiry_and_bindings() {
         Some(&owner),
     )
     .await;
-    assert_eq!(status, 400, "an over-long workload must be rejected: {body}");
+    assert_eq!(
+        status, 400,
+        "an over-long workload must be rejected: {body}"
+    );
 
     let (status, body) = post(
         &server,
@@ -3329,4 +3351,323 @@ async fn grant_binding_validation_rejects_bad_expiry_and_bindings() {
     let (status, list) = get(&server, "/api/v1/grants", Some(&owner)).await;
     assert_eq!(status, 200);
     assert!(list["owned"].as_array().expect("owned").is_empty());
+}
+
+// --- Owner model (audit A-04) ------------------------------------------------
+
+/// The capability token configured on the test instance.
+const ADMIN_TOKEN: &str = "airport-admin-capability-for-tests-0123456789";
+
+/// A server that honours the admin capability. Without this the header is
+/// ignored, which is the safe default for a real deployment.
+async fn spawn_with_admin_capability() -> TestServer {
+    let mut config = Config::dev_defaults();
+    config.service_admin_token = Some(ADMIN_TOKEN.to_string());
+    spawn_with(config).await
+}
+
+/// Register an account with an explicit owner identity, then sign in.
+async fn register_owned(
+    server: &TestServer,
+    email: &str,
+    subject: &str,
+    kind: &str,
+) -> (String, String) {
+    let (status, body) = post(
+        server,
+        "/api/v1/auth/register",
+        json!({
+            "email": email,
+            "password": PASSWORD,
+            "displayName": "Owned",
+            "ownerSubject": subject,
+            "ownerKind": kind,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 202, "registration failed: {body}");
+    let (status, session) = post(
+        server,
+        "/api/v1/auth/login",
+        json!({ "email": email, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "sign-in after registration failed: {session}");
+    (
+        session["accessToken"]
+            .as_str()
+            .expect("access token")
+            .to_string(),
+        session["user"]["id"].as_str().expect("user id").to_string(),
+    )
+}
+
+async fn get_as_admin(server: &TestServer, path: &str, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .get(format!("{}{path}", server.http))
+        .bearer_auth(token)
+        .header("x-airport-admin-capability", ADMIN_TOKEN)
+        .send()
+        .await
+        .expect("request");
+    decode(response).await
+}
+
+async fn post_as_admin(server: &TestServer, path: &str, body: Value, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{}{path}", server.http))
+        .bearer_auth(token)
+        .header("x-airport-admin-capability", ADMIN_TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .expect("request");
+    decode(response).await
+}
+
+async fn ticket_as_admin(server: &TestServer, token: &str, kind: &str) -> String {
+    let (status, body) =
+        post_as_admin(server, "/api/v1/tickets", json!({ "kind": kind }), token).await;
+    assert_eq!(status, 201, "admin ticket failed: {body}");
+    body["ticket"].as_str().expect("ticket").to_string()
+}
+
+/// User A must not see, manage, or connect to user B's device. The owner
+/// boundary is in Airport now, not only in the Website's map.
+#[tokio::test]
+async fn a_user_cannot_list_manage_or_connect_to_another_owners_device() {
+    let server = spawn().await;
+    let (alice, alice_id) =
+        register_owned(&server, "alice-a@example.com", "ekravo-user-a", "user").await;
+    let (bob, _bob_id) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _bob_credential) = pair_device(&server, &bob, "Bob's laptop").await;
+
+    // Listing is account-scoped, which is strictly inside the caller's owner
+    // scope, so another owner's device is absent.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&alice)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["devices"].as_array().expect("devices").is_empty(),
+        "user A must not see user B's devices: {body}"
+    );
+    // Bob still sees his own device.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&bob)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
+
+    // A known id is a scope violation, answered as such instead of pretending
+    // the device does not exist.
+    for path in [
+        format!("/api/v1/devices/{bob_device}"),
+        format!("/api/v1/devices/{bob_device}/rotate"),
+    ] {
+        let (status, body) = if path.ends_with("/rotate") {
+            post(&server, &path, json!({}), Some(&alice)).await
+        } else {
+            delete(&server, &path, &alice).await
+        };
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "owner_mismatch", "{path}: {body}");
+    }
+
+    // Connect: a ticket naming a device outside the caller's scope is refused at
+    // the handshake. The ticket is inserted directly so the check under test is
+    // the connect path, not ticket minting.
+    let raw_ticket = airport_server::auth::new_secret(32);
+    store::create_ticket(
+        &server.state.pool,
+        &airport_server::util::new_id("tkt"),
+        &sha256_hex(&raw_ticket),
+        &alice_id,
+        Some(&bob_device),
+        "device",
+        airport_server::util::now_secs() + 90,
+        false,
+    )
+    .await
+    .expect("ticket");
+    assert_eq!(
+        connect_status(&server, &raw_ticket).await,
+        403,
+        "a cross-owner device socket must be refused"
+    );
+}
+
+/// User A must not send into user B's mailbox, and a grant must never join two
+/// owners.
+#[tokio::test]
+async fn a_user_cannot_send_into_another_owners_mailbox_or_grant_their_device() {
+    let server = spawn().await;
+    let (alice, _alice_id) =
+        register_owned(&server, "alice-a@example.com", "ekravo-user-a", "user").await;
+    let (bob, _bob_id) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _bob_credential) = pair_device(&server, &bob, "Bob's laptop").await;
+    let (alice_device, _alice_credential) = pair_device(&server, &alice, "Alice's laptop").await;
+
+    // Sending across owners is `owner_mismatch`, not `forbidden`: the caller
+    // never had access, and the two cases must stay distinguishable.
+    let client_ticket = ticket(&server, &alice, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&bob_device, "cross-1", "chat.send", "{}"),
+    )
+    .await;
+    let error = read_type(&mut client, "error").await;
+    assert_eq!(error["code"], "owner_mismatch", "{error}");
+
+    // Creating a grant against Bob's device is a scope violation.
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": bob_device,
+            "granteeEmail": "alice-a@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&alice),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // Sharing Alice's own device with Bob would join two owners, so it is
+    // refused even though Alice owns the device.
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": alice_device,
+            "granteeEmail": "bob-b@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&alice),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // Nothing was created on either side.
+    let (_, list) = get(&server, "/api/v1/grants", Some(&alice)).await;
+    assert!(list["owned"].as_array().expect("owned").is_empty());
+}
+
+/// A `service` caller that presents the admin capability keeps today's
+/// shared-account behaviour; without it, it is confined like any other owner.
+#[tokio::test]
+async fn a_service_caller_with_the_admin_capability_acts_across_owners() {
+    let server = spawn_with_admin_capability().await;
+    let (service, _service_id) =
+        register_owned(&server, "website@example.com", "website", "service").await;
+    let (bob, _bob_id) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (_guest, _guest_id) =
+        register_owned(&server, "guest-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _bob_credential) = pair_device(&server, &bob, "Bob's laptop").await;
+
+    // Without the capability the service account stays inside its own scope.
+    let (status, body) = get(&server, "/api/v1/devices?all=true", Some(&service)).await;
+    assert_eq!(status, 403, "{body}");
+    let client_ticket = ticket(&server, &service, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&bob_device, "no-cap-1", "chat.send", "{}"),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut client, "error").await["code"],
+        "owner_mismatch"
+    );
+
+    // The capability is only meaningful for a `service` owner: a `user` account
+    // that sends the same header is still confined.
+    let (status, body) = get_as_admin(&server, "/api/v1/devices?all=true", &bob).await;
+    assert_eq!(status, 403, "{body}");
+
+    // With the capability the admin listing spans owners and names them.
+    let (status, body) = get_as_admin(&server, "/api/v1/devices?all=true", &service).await;
+    assert_eq!(status, 200, "{body}");
+    let device = body["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .find(|device| device["id"] == bob_device.as_str())
+        .expect("Bob's device in the admin listing");
+    assert_eq!(device["owner"]["subject"], "ekravo-user-b");
+    assert_eq!(device["owner"]["kind"], "user");
+
+    // A send into Bob's mailbox is accepted without a grant, exactly as the
+    // shared service account worked before the owner model.
+    let admin_ticket = ticket_as_admin(&server, &service, "client").await;
+    let mut admin = connect(&server, &admin_ticket).await;
+    read_type(&mut admin, "welcome").await;
+    send_frame(
+        &mut admin,
+        message(&bob_device, "admin-1", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(read_type(&mut admin, "ack").await["status"], "queued");
+
+    // And it can create a grant inside Bob's scope. The grant belongs to Bob's
+    // account, not to the service account that created it.
+    let (status, body) = post_as_admin(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": bob_device,
+            "granteeEmail": "guest-b@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        &service,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["granteeEmail"], "guest-b@example.com");
+    let (status, body) = get(&server, "/api/v1/grants", Some(&bob)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["owned"].as_array().expect("owned").len(),
+        1,
+        "the grant must belong to the device's owner: {body}"
+    );
+    let (status, body) = get(&server, "/api/v1/grants", Some(&service)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["owned"].as_array().expect("owned").is_empty(),
+        "the service account must not own another owner's grant: {body}"
+    );
+}
+
+/// An account registered without an owner identity keeps the pre-A-04
+/// behaviour: it joins the shared service scope, so a grant between two such
+/// accounts still works.
+#[tokio::test]
+async fn default_registration_keeps_the_shared_service_scope() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "shared-owner@example.com").await;
+    let (guest, _) = register(&server, "shared-guest@example.com").await;
+    let (device_id, _credential) = pair_device(&server, &owner, "Shared").await;
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "shared-guest@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, shared) = get(&server, "/api/v1/devices/shared", Some(&guest)).await;
+    assert_eq!(status, 200);
+    assert_eq!(shared["devices"].as_array().expect("shared").len(), 1);
 }

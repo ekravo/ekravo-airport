@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{hash_password, issue_access_token, new_secret, sha256_hex, verify_password};
 use crate::error::{is_unique_violation, ApiError};
 use crate::extract::{ApiJson, AuthUser};
+use crate::owner::{clean_owner_kind, clean_owner_subject, OwnerIdentity};
 use crate::routes::client_ip;
 use crate::state::AppState;
 use crate::store::{self, UserRow};
@@ -24,6 +25,13 @@ pub struct RegisterRequest {
     pub email: String,
     pub password: String,
     pub display_name: Option<String>,
+    /// The Ekravo owner this account acts for. Omitted means the account joins
+    /// the shared `legacy-service` scope, which is the pre-A-04 behaviour: one
+    /// Website service account owns every device.
+    pub owner_subject: Option<String>,
+    /// `user`, `tenant`, or `service`. Defaults to `service` when no owner is
+    /// named (the legacy scope) and to `user` when only a subject is named.
+    pub owner_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,25 +220,50 @@ pub async fn register(
     // endpoint into an account-enumeration oracle.
     let password_hash = hash_registration_password(&request.password)?;
 
+    let user_id = new_id("usr");
+    // The owner identity is fixed at registration: a later request cannot move
+    // an existing account into another owner's scope, because the duplicate
+    // branch below keeps the stored row untouched. A caller that names only a
+    // subject gets the narrowest kind (`user`); a caller that names only a kind
+    // gets its own account id as the subject.
+    let owner = match (
+        request.owner_subject.as_deref(),
+        request.owner_kind.as_deref(),
+    ) {
+        (Some(subject), Some(kind)) => {
+            OwnerIdentity::new(clean_owner_subject(subject)?, clean_owner_kind(kind)?)
+        }
+        (Some(subject), None) => {
+            OwnerIdentity::new(clean_owner_subject(subject)?, crate::owner::OwnerKind::User)
+        }
+        (None, Some(kind)) => OwnerIdentity::new(user_id.clone(), clean_owner_kind(kind)?),
+        (None, None) => OwnerIdentity::legacy_service(),
+    };
+
     // Both branches below answer with the identical `202 Accepted` body. The
     // route is therefore "create the account if it is missing", not "report
     // whether it exists": a duplicate silently keeps the stored password hash
     // and never issues a session. The caller signs in afterwards, which is the
     // only place credentials are checked.
     if store::user_by_email(&state.pool, &email).await?.is_none() {
-        let user_id = new_id("usr");
         match store::create_user_guarded(
             &state.pool,
             &user_id,
             &email,
             &password_hash,
             display_name.as_deref(),
+            &owner,
             state.config.allow_registration,
         )
         .await
         {
             Ok(store::CreateUserOutcome::Created) => {
-                tracing::info!(user_id = %user_id, "account registered");
+                tracing::info!(
+                    user_id = %user_id,
+                    owner_subject = %owner.subject,
+                    owner_kind = owner.kind.as_str(),
+                    "account registered"
+                );
             }
             // A concurrent registration won the race, or the instance closed
             // registration between the check and the insert. The first case is
@@ -405,7 +438,7 @@ pub struct MeResponse {
 
 pub async fn me(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, .. }: AuthUser,
 ) -> Result<Json<MeResponse>, ApiError> {
     let user = store::user_by_id(&state.pool, &user_id)
         .await?
@@ -436,6 +469,8 @@ mod tests {
             email: email.into(),
             password: "correct horse battery staple".into(),
             display_name: None,
+            owner_subject: None,
+            owner_kind: None,
         })
     }
 

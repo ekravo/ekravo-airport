@@ -10,6 +10,7 @@ use crate::auth::{
     bearer_token, decode_access_token, secret_prefix, sha256_hex, DEVICE_CREDENTIAL_PREFIX,
 };
 use crate::error::ApiError;
+use crate::owner::{admin_capability_presented, OwnerScope};
 use crate::state::AppState;
 use crate::store;
 
@@ -43,6 +44,10 @@ where
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub user_id: String,
+    /// The owner scope this caller may act within. Built from the account's
+    /// stored owner identity, widened only when the caller is a `service`
+    /// account that presented the admin capability.
+    pub owner: OwnerScope,
 }
 
 impl FromRequestParts<Arc<AppState>> for AuthUser {
@@ -74,7 +79,13 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         if claims.epoch != user.token_epoch {
             return Err(ApiError::unauthorized("access token is invalid or expired"));
         }
-        Ok(AuthUser { user_id: user.id })
+        let admin =
+            admin_capability_presented(&parts.headers, state.config.service_admin_token.as_deref());
+        let identity = user.owner_identity();
+        Ok(AuthUser {
+            user_id: user.id,
+            owner: OwnerScope::new(identity.subject, identity.kind, admin),
+        })
     }
 }
 
@@ -83,6 +94,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
 pub struct DeviceActor {
     pub device_id: String,
     pub user_id: String,
+    pub owner: OwnerScope,
 }
 
 /// Either a user token or a device credential. Used by the ticket endpoint,
@@ -105,6 +117,13 @@ impl Actor {
         match self {
             Actor::User(_) => None,
             Actor::Device(device) => Some(&device.device_id),
+        }
+    }
+
+    pub fn owner(&self) -> &OwnerScope {
+        match self {
+            Actor::User(user) => &user.owner,
+            Actor::Device(device) => &device.owner,
         }
     }
 }
@@ -146,14 +165,18 @@ impl FromRequestParts<Arc<AppState>> for Actor {
             return Err(ApiError::unauthorized("device credential is invalid"));
         }
 
-        store::user_by_id(&state.pool, &device.user_id)
+        let user = store::user_by_id(&state.pool, &device.user_id)
             .await?
             .filter(|user| user.disabled == 0)
             .ok_or_else(|| ApiError::unauthorized("account is not active"))?;
 
+        let admin =
+            admin_capability_presented(&parts.headers, state.config.service_admin_token.as_deref());
+        let identity = user.owner_identity();
         Ok(Actor::Device(DeviceActor {
             device_id: device.id,
             user_id: device.user_id,
+            owner: OwnerScope::new(identity.subject, identity.kind, admin),
         }))
     }
 }

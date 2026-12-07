@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 use sqlx::SqlitePool;
 
 use crate::error::{is_unique_violation, ApiError};
+use crate::owner::{OwnerIdentity, OwnerKind};
 use crate::util::now_secs;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -17,6 +18,19 @@ pub struct UserRow {
     /// Incremented by `logout`. Every access token carries the value it was
     /// issued with, so a bump invalidates all of them at once.
     pub token_epoch: i64,
+    /// The Ekravo owner this account acts for. Opaque; see [`crate::owner`].
+    pub owner_subject: String,
+    /// `user`, `tenant`, or `service`.
+    pub owner_kind: String,
+}
+
+impl UserRow {
+    pub fn owner_identity(&self) -> OwnerIdentity {
+        OwnerIdentity::new(
+            self.owner_subject.clone(),
+            OwnerKind::from_db(&self.owner_kind),
+        )
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -34,6 +48,10 @@ pub struct RefreshRow {
 pub struct DeviceRow {
     pub id: String,
     pub user_id: String,
+    /// Inherited from the owning account at pairing time.
+    pub owner_subject: String,
+    /// Inherited from the owning account at pairing time.
+    pub owner_kind: String,
     pub name: String,
     pub platform: Option<String>,
     pub public_key: Option<String>,
@@ -42,6 +60,15 @@ pub struct DeviceRow {
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
     pub revoked_at: Option<i64>,
+}
+
+impl DeviceRow {
+    pub fn owner_identity(&self) -> OwnerIdentity {
+        OwnerIdentity::new(
+            self.owner_subject.clone(),
+            OwnerKind::from_db(&self.owner_kind),
+        )
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -58,6 +85,10 @@ pub struct TicketRow {
     pub device_id: Option<String>,
     pub kind: String,
     pub expires_at: i64,
+    /// Whether the admin capability was presented when the ticket was minted.
+    /// Carries a service caller's cross-owner scope across the WebSocket
+    /// upgrade, which cannot carry the capability header itself.
+    pub admin: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -66,6 +97,9 @@ pub struct GrantRow {
     pub device_id: String,
     pub owner_user_id: String,
     pub grantee_user_id: String,
+    /// The owner subject of the device the grant is bound to. A grant never
+    /// crosses owners: the grantee is in the same scope.
+    pub owner_subject: String,
     pub label: Option<String>,
     pub allowed_events: String,
     pub created_at: i64,
@@ -143,6 +177,8 @@ pub enum StoreError {
     GrantExpired,
     #[error("the grant is bound to a different workload")]
     GrantAudienceMismatch,
+    #[error("the resource belongs to a different owner")]
+    OwnerMismatch,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }
@@ -152,16 +188,17 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::DeviceUnavailable => ApiError::not_found("device not found"),
             StoreError::MailboxFull => ApiError::internal("the request could not be completed"),
-            StoreError::GrantExpired => ApiError::new(
-                StatusCode::GONE,
-                "grant_expired",
-                "the grant has expired",
-            ),
+            StoreError::GrantExpired => {
+                ApiError::new(StatusCode::GONE, "grant_expired", "the grant has expired")
+            }
             StoreError::GrantAudienceMismatch => ApiError::new(
                 StatusCode::FORBIDDEN,
                 "grant_audience_mismatch",
                 "the grant is bound to a different workload",
             ),
+            StoreError::OwnerMismatch => {
+                ApiError::owner_mismatch("the resource belongs to a different owner")
+            }
             StoreError::Sqlx(error) => error.into(),
         }
     }
@@ -175,15 +212,20 @@ pub async fn create_user(
     email: &str,
     password_hash: &str,
     display_name: Option<&str>,
+    owner: &OwnerIdentity,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO users (id, email, password_hash, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users
+         (id, email, password_hash, display_name, created_at, owner_subject, owner_kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(email)
     .bind(password_hash)
     .bind(display_name)
     .bind(now_secs())
+    .bind(owner.as_str())
+    .bind(owner.kind.as_str())
     .execute(pool)
     .await
     .map(|_| ())
@@ -201,12 +243,14 @@ pub enum CreateUserOutcome {
 /// count and inserting in separate statements lets several simultaneous
 /// requests all observe an empty users table and all create an account on a
 /// closed instance. `BEGIN IMMEDIATE` serializes the check with the insert.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_user_guarded(
     pool: &SqlitePool,
     id: &str,
     email: &str,
     password_hash: &str,
     display_name: Option<&str>,
+    owner: &OwnerIdentity,
     allow_registration: bool,
 ) -> Result<CreateUserOutcome, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -221,13 +265,17 @@ pub async fn create_user_guarded(
     }
 
     if let Err(error) = sqlx::query(
-        "INSERT INTO users (id, email, password_hash, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users
+         (id, email, password_hash, display_name, created_at, owner_subject, owner_kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(email)
     .bind(password_hash)
     .bind(display_name)
     .bind(now_secs())
+    .bind(owner.as_str())
+    .bind(owner.kind.as_str())
     .execute(&mut *tx)
     .await
     {
@@ -495,11 +543,14 @@ pub async fn release_pairing_code(
 pub async fn create_device(pool: &SqlitePool, device: &DeviceRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO devices
-         (id, user_id, name, platform, public_key, credential_hash, credential_prefix, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, user_id, owner_subject, owner_kind, name, platform, public_key,
+          credential_hash, credential_prefix, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&device.id)
     .bind(&device.user_id)
+    .bind(&device.owner_subject)
+    .bind(&device.owner_kind)
     .bind(&device.name)
     .bind(&device.platform)
     .bind(&device.public_key)
@@ -537,11 +588,14 @@ pub async fn create_device_guarded(
 
     if let Err(error) = sqlx::query(
         "INSERT INTO devices
-         (id, user_id, name, platform, public_key, credential_hash, credential_prefix, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, user_id, owner_subject, owner_kind, name, platform, public_key,
+          credential_hash, credential_prefix, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&device.id)
     .bind(&device.user_id)
+    .bind(&device.owner_subject)
+    .bind(&device.owner_kind)
     .bind(&device.name)
     .bind(&device.platform)
     .bind(&device.public_key)
@@ -573,6 +627,17 @@ pub async fn devices_for_user(
         "SELECT * FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at",
     )
     .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Every active device on the instance, for an admin listing. Only a caller
+/// that presented the admin capability may reach this; the owner is included in
+/// the response so the operator can tell whose device is whose.
+pub async fn devices_all(pool: &SqlitePool) -> Result<Vec<DeviceRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceRow>(
+        "SELECT * FROM devices WHERE revoked_at IS NULL ORDER BY owner_subject, created_at",
+    )
     .fetch_all(pool)
     .await
 }
@@ -815,6 +880,7 @@ pub async fn touch_device(pool: &SqlitePool, device_id: &str) -> Result<(), sqlx
 
 // --- Tickets ----------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_ticket(
     pool: &SqlitePool,
     id: &str,
@@ -823,10 +889,12 @@ pub async fn create_ticket(
     device_id: Option<&str>,
     kind: &str,
     expires_at: i64,
+    admin: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO tickets (id, ticket_hash, user_id, device_id, kind, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tickets
+         (id, ticket_hash, user_id, device_id, kind, expires_at, created_at, admin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(ticket_hash)
@@ -835,6 +903,7 @@ pub async fn create_ticket(
     .bind(kind)
     .bind(expires_at)
     .bind(now_secs())
+    .bind(i64::from(admin))
     .execute(pool)
     .await
     .map(|_| ())
@@ -847,7 +916,7 @@ pub async fn consume_ticket(
     sqlx::query_as::<_, TicketRow>(
         "UPDATE tickets SET consumed_at = ?
          WHERE ticket_hash = ? AND consumed_at IS NULL AND expires_at > ?
-         RETURNING id, user_id, device_id, kind, expires_at",
+         RETURNING id, user_id, device_id, kind, expires_at, admin",
     )
     .bind(now_secs())
     .bind(ticket_hash)
@@ -864,29 +933,34 @@ pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), Sto
     // can commit between that read and this INSERT and leave an active grant on
     // a revoked device.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let revoked: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?")
+    // The route authorized the caller against the device's owner scope. The
+    // write re-reads the device so a concurrent `revoke_device` cannot commit
+    // between that check and this INSERT, and binds the grant to the owner the
+    // device actually has rather than to whatever the caller claimed.
+    let device_owner: Option<(Option<i64>, String)> =
+        sqlx::query_as("SELECT revoked_at, owner_subject FROM devices WHERE id = ?")
             .bind(&grant.device_id)
-            .bind(&grant.owner_user_id)
             .fetch_optional(&mut *tx)
             .await?;
-    match revoked {
-        Some(None) => {}
-        Some(Some(_)) | None => {
-            tx.rollback().await?;
-            return Err(StoreError::DeviceUnavailable);
-        }
+    let Some((revoked_at, owner_subject)) = device_owner else {
+        tx.rollback().await?;
+        return Err(StoreError::DeviceUnavailable);
+    };
+    if revoked_at.is_some() {
+        tx.rollback().await?;
+        return Err(StoreError::DeviceUnavailable);
     }
     sqlx::query(
         "INSERT INTO grants
-         (id, device_id, owner_user_id, grantee_user_id, label, allowed_events,
-          created_at, expires_at, workload, audience)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, device_id, owner_user_id, grantee_user_id, owner_subject, label,
+          allowed_events, created_at, expires_at, workload, audience)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&grant.id)
     .bind(&grant.device_id)
     .bind(&grant.owner_user_id)
     .bind(&grant.grantee_user_id)
+    .bind(&owner_subject)
     .bind(&grant.label)
     .bind(&grant.allowed_events)
     .bind(grant.created_at)
@@ -1047,6 +1121,20 @@ pub async fn insert_message(
 ) -> Result<InsertOutcome, StoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
+    // The mailbox entry is bound to the target device's owner, read from the
+    // device row rather than from the sender's request. The route has already
+    // authorized the send against this same scope; doing it here as well means
+    // a row can never be stored under an owner the device does not have.
+    let owner_subject: Option<String> =
+        sqlx::query_scalar("SELECT owner_subject FROM devices WHERE id = ?")
+            .bind(new.target_device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(owner_subject) = owner_subject else {
+        tx.rollback().await?;
+        return Err(StoreError::DeviceUnavailable);
+    };
+
     if let Some(existing) = sqlx::query_as::<_, MessageRow>(
         "SELECT * FROM messages
          WHERE target_device_id = ? AND sender_key = ? AND msg_id = ?",
@@ -1089,13 +1177,14 @@ pub async fn insert_message(
 
     if let Err(error) = sqlx::query(
         "INSERT INTO messages
-         (id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
-          sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
-          enc, reply_to, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, target_device_id, owner_subject, seq, sender_key, sender_user_id,
+          sender_device_id, sender_connection_id, sender_public_key, msg_id, event,
+          content_type, payload, enc, reply_to, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(new.id)
     .bind(new.target_device_id)
+    .bind(&owner_subject)
     .bind(seq)
     .bind(new.sender_key)
     .bind(new.sender_user_id)

@@ -108,6 +108,7 @@ pub async fn create(
         device_id.as_deref(),
         role,
         expires_at,
+        actor.owner().is_admin(),
     )
     .await?;
 

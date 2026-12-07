@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use airport_server::db;
-use base64::Engine;
+use airport_server::owner::OwnerIdentity;
 use airport_server::store::{
     self, CreateDeviceOutcome, CreateUserOutcome, DeviceRow, InsertOutcome, NewMessage,
     RetentionCounters, RotateKeyOutcome, StoreError,
 };
+use base64::Engine;
 
 struct TempDatabase {
     directory: PathBuf,
@@ -63,6 +64,7 @@ async fn closed_registration_admits_exactly_one_account_under_race() {
                 &format!("race-{index}@example.com"),
                 "hash",
                 None,
+                &OwnerIdentity::user(format!("usr_race_{index}")),
                 false,
             )
             .await
@@ -93,9 +95,16 @@ async fn closed_registration_admits_exactly_one_account_under_race() {
 async fn device_pairing_cap_holds_under_concurrent_exchanges() {
     let pool = db::connect("sqlite::memory:", 1).await.expect("database");
     db::migrate(&pool).await.expect("schema");
-    store::create_user(&pool, "usr_cap", "cap@example.com", "hash", None)
-        .await
-        .expect("user");
+    store::create_user(
+        &pool,
+        "usr_cap",
+        "cap@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_cap"),
+    )
+    .await
+    .expect("user");
 
     let barrier = Arc::new(tokio::sync::Barrier::new(9));
     let mut tasks = Vec::new();
@@ -110,6 +119,8 @@ async fn device_pairing_cap_holds_under_concurrent_exchanges() {
                 &DeviceRow {
                     id: id.clone(),
                     user_id: "usr_cap".to_string(),
+                    owner_subject: "usr_cap".to_string(),
+                    owner_kind: "user".to_string(),
                     name: format!("Device {index}"),
                     platform: None,
                     public_key: None,
@@ -153,14 +164,23 @@ async fn concurrent_inserts_and_acks_do_not_lose_messages_to_busy_snapshot() {
     let pool = db::connect(&database.url, 8).await.expect("database");
     db::migrate(&pool).await.expect("schema");
 
-    store::create_user(&pool, "usr_concurrency", "c@example.com", "hash", None)
-        .await
-        .expect("user");
+    store::create_user(
+        &pool,
+        "usr_concurrency",
+        "c@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_concurrency"),
+    )
+    .await
+    .expect("user");
     store::create_device(
         &pool,
         &DeviceRow {
             id: "dev_concurrency".to_string(),
             user_id: "usr_concurrency".to_string(),
+            owner_subject: "usr_concurrency".to_string(),
+            owner_kind: "user".to_string(),
             name: "Concurrent device".to_string(),
             platform: Some("test".to_string()),
             public_key: None,
@@ -274,6 +294,7 @@ async fn seed_device(pool: &sqlx::SqlitePool, user_id: &str, device_id: &str) {
         &format!("{user_id}@example.com"),
         "hash",
         None,
+        &OwnerIdentity::user(user_id),
     )
     .await
     .expect("user");
@@ -282,6 +303,8 @@ async fn seed_device(pool: &sqlx::SqlitePool, user_id: &str, device_id: &str) {
         &DeviceRow {
             id: device_id.to_string(),
             user_id: user_id.to_string(),
+            owner_subject: user_id.to_string(),
+            owner_kind: "user".to_string(),
             name: "Mailbox device".to_string(),
             platform: Some("test".to_string()),
             public_key: None,
@@ -713,17 +736,33 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
     let pool = db::connect(&database.url, 4).await.expect("database");
     db::migrate(&pool).await.expect("schema");
 
-    store::create_user(&pool, "usr_owner", "owner@example.com", "hash", None)
-        .await
-        .expect("owner");
-    store::create_user(&pool, "usr_grantee", "grantee@example.com", "hash", None)
-        .await
-        .expect("grantee");
+    store::create_user(
+        &pool,
+        "usr_owner",
+        "owner@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_owner"),
+    )
+    .await
+    .expect("owner");
+    store::create_user(
+        &pool,
+        "usr_grantee",
+        "grantee@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_grantee"),
+    )
+    .await
+    .expect("grantee");
     store::create_device(
         &pool,
         &DeviceRow {
             id: "dev_shared".to_string(),
             user_id: "usr_owner".to_string(),
+            owner_subject: "usr_owner".to_string(),
+            owner_kind: "user".to_string(),
             name: "Shared".to_string(),
             platform: Some("test".to_string()),
             public_key: None,
@@ -742,6 +781,7 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
         device_id: "dev_shared".to_string(),
         owner_user_id: "usr_owner".to_string(),
         grantee_user_id: "usr_grantee".to_string(),
+        owner_subject: "usr_owner".to_string(),
         label: None,
         allowed_events: r#"["*"]"#.to_string(),
         created_at,
@@ -846,9 +886,16 @@ async fn concurrent_key_rotations_replace_the_key_exactly_once() {
     let pool = db::connect(&database.url, 8).await.expect("database");
     db::migrate(&pool).await.expect("schema");
 
-    store::create_user(&pool, "usr_rotate", "rotate@example.com", "hash", None)
-        .await
-        .expect("user");
+    store::create_user(
+        &pool,
+        "usr_rotate",
+        "rotate@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_rotate"),
+    )
+    .await
+    .expect("user");
     let old_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
     let new_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
     store::create_device(
@@ -856,6 +903,8 @@ async fn concurrent_key_rotations_replace_the_key_exactly_once() {
         &DeviceRow {
             id: "dev_rotate".to_string(),
             user_id: "usr_rotate".to_string(),
+            owner_subject: "usr_rotate".to_string(),
+            owner_kind: "user".to_string(),
             name: "Rotating device".to_string(),
             platform: Some("test".to_string()),
             public_key: Some(old_key.clone()),

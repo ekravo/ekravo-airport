@@ -139,7 +139,7 @@ fn patterns_of(grant: &GrantRow) -> Vec<String> {
 
 pub async fn create(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, owner }: AuthUser,
     ApiJson(request): ApiJson<CreateGrantRequest>,
 ) -> Result<(StatusCode, Json<OwnedGrantDto>), ApiError> {
     // Grant creation looks accounts up by email. Rate limiting it per account
@@ -156,7 +156,13 @@ pub async fn create(
         .await?
         .filter(|device| device.revoked_at.is_none())
         .ok_or_else(|| ApiError::not_found("device not found"))?;
-    if device.user_id != user_id {
+    // Owner first: a device in another owner's scope is a scope violation, not
+    // a missing resource. A service caller that presented the admin capability
+    // may act inside that other scope, which is today's shared-account
+    // behaviour. A different account in the *same* scope keeps the old 404,
+    // because that is an ordinary "not your device".
+    owner.require(&device.owner_subject)?;
+    if device.user_id != user_id && !owner.is_admin() {
         return Err(ApiError::not_found("device not found"));
     }
 
@@ -167,6 +173,14 @@ pub async fn create(
     if grantee.id == user_id {
         return Err(ApiError::bad_request(
             "you already have access to your own devices",
+        ));
+    }
+    // A grant never crosses owners. The admin capability lets a service caller
+    // create a grant *inside* another scope; it does not let one grant join two
+    // scopes, because that would move the boundary back into the Website.
+    if grantee.owner_subject != device.owner_subject {
+        return Err(ApiError::owner_mismatch(
+            "a grant cannot cross owner boundaries",
         ));
     }
 
@@ -204,8 +218,11 @@ pub async fn create(
     let grant = GrantRow {
         id: new_id("grant"),
         device_id: device.id.clone(),
-        owner_user_id: user_id.clone(),
+        // The grant belongs to the device's account, not to the actor: an
+        // admin creating it inside another scope must not appear as its owner.
+        owner_user_id: device.user_id.clone(),
         grantee_user_id: grantee.id.clone(),
+        owner_subject: device.owner_subject.clone(),
         label: request
             .label
             .as_deref()
@@ -250,7 +267,7 @@ pub async fn create(
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, .. }: AuthUser,
 ) -> Result<Json<GrantListResponse>, ApiError> {
     let owned_rows = store::grants_owned_by(&state.pool, &user_id).await?;
     let mut owned = Vec::new();
@@ -309,12 +326,13 @@ pub async fn list(
 /// existence is not confirmed.
 pub async fn revoke(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, owner }: AuthUser,
     Path(grant_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let grant = store::grant_by_id(&state.pool, &grant_id)
         .await?
         .ok_or_else(|| ApiError::not_found("grant not found"))?;
+    owner.require(&grant.owner_subject)?;
     if grant.owner_user_id != user_id && grant.grantee_user_id != user_id {
         return Err(ApiError::not_found("grant not found"));
     }

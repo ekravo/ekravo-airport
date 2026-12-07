@@ -191,6 +191,30 @@ handshake. The long-lived device credential is never placed in a URL. The device
 client stores it in a 0600 config file; a production desktop client should keep it
 in the OS credential store (see [integration.md](integration.md)).
 
+## Owner model
+
+The authorization boundary between two Ekravo users lives in Airport, not in the
+Website's map (audit A-04).
+
+* `users` carries `owner_subject` (an opaque Ekravo user or tenant id) and
+  `owner_kind` (`user`, `tenant`, or `service`). Both are fixed at registration.
+* `devices` copies its account's identity at pairing time; `grants` and
+  `messages` copy the owner subject of the device they reference. The owner of a
+  row is therefore never taken from the caller's request, only from the row it
+  is attached to.
+* Every read and write path checks the caller's scope: device list, WebSocket
+  connect, mailbox send and receive, grant create and revoke, and presence. A
+  cross-scope resource answers `owner_mismatch` (`403`, or the `owner_mismatch`
+  error frame) instead of pretending it is missing.
+* A `service` account that presents `AIRPORT_SERVICE_ADMIN_TOKEN` in
+  `x-airport-admin-capability` keeps the pre-A-04 shared-account behaviour and
+  may act across owners. The capability is minted into a connection ticket
+  (`tickets.admin`) so a WebSocket, which cannot carry the header, keeps the
+  scope it was authorized with. A `user` or `tenant` account is never widened.
+* Schema version 6 backfills every pre-existing row as one shared `service` owner
+  named `legacy-service`, so an upgrade changes no authorization decision. An
+  account registered without an owner identity joins that same scope.
+
 ## Delivery semantics
 
 - **Devices: at-least-once across process crashes.** A stored message is

@@ -186,6 +186,8 @@ No authentication. The first account is always allowed, even with
 | `email` | string | yes | Trimmed and lowercased; at most 254 characters; one `@` with a dot in the domain |
 | `password` | string | yes | 10–256 characters |
 | `displayName` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
+| `ownerSubject` | string | no | Opaque Ekravo user or tenant id the account acts for; trimmed, at most 128 characters, no control characters |
+| `ownerKind` | string | no | `user`, `tenant`, or `service`. See [Owner model](#owner-model) |
 
 Response `202`: a fixed acknowledgement, identical for a new address and for one
 that is already registered:
@@ -271,6 +273,57 @@ Response `200`:
 ```
 
 `devices` counts active (non-revoked) devices. `401` for a missing or stale token.
+The account's owner identity is deliberately not exposed here; see
+[Owner model](#owner-model).
+
+## Owner model
+
+Airport, not the Website, is the authorization boundary between Ekravo users
+(audit A-04). Every account carries an **owner identity**:
+
+| Field | Meaning |
+| --- | --- |
+| `ownerSubject` | Opaque Ekravo user or tenant id. Fixed at registration; a later request cannot move an account into another owner's scope. |
+| `ownerKind` | `user` (one person), `tenant` (several accounts and devices), or `service` (a backend acting for users, such as the Website). |
+
+A device inherits its account's owner at pairing time. Every grant and every
+queued mailbox row is bound to the owner subject of the device it belongs to.
+A grant **never** crosses owners: the grantee must be in the same owner scope as
+the device.
+
+Rules enforced on every read and write path (device list, connect, mailbox
+send/receive, grant create/revoke, presence):
+
+* A caller acts only within its own owner subject. A device, grant, or mailbox
+  row in another scope is refused with `403 owner_mismatch`, not `404`. The
+  distinction matters: `not_found` means the id is wrong, `owner_mismatch` means
+  the caller reached into another owner's scope.
+* A `service` caller may act across owners only when it presents the admin
+  capability: the `x-airport-admin-capability` header carrying
+  `AIRPORT_SERVICE_ADMIN_TOKEN`. Without it, a service account is confined
+  exactly like any other owner. A `user` or `tenant` account is never widened,
+  whatever header it sends. An instance with no `AIRPORT_SERVICE_ADMIN_TOKEN`
+  configured never honours the header.
+* `GET /devices?all=true` lists every device on the instance and includes each
+  device's `owner` object. It requires the admin capability; any other caller
+  gets `403`.
+* An account registered without `ownerSubject`/`ownerKind` joins the shared
+  `legacy-service` scope, which is the pre-A-04 deployment: one Website service
+  account owns every device. Register each Ekravo owner explicitly to get a real
+  boundary.
+
+```bash
+# One account per Ekravo user: the boundary now lives in Airport.
+curl -s -X POST "$BASE_URL/api/v1/auth/register" \
+  -H 'content-type: application/json' \
+  -d '{"email":"alice@example.com","password":"at least 10 characters",
+       "ownerSubject":"ekravo-user-1234","ownerKind":"user"}'
+
+# Operator-only: list every owner's devices.
+curl -s "$BASE_URL/api/v1/devices?all=true" \
+  -H "authorization: Bearer $ACCESS_TOKEN" \
+  -H "x-airport-admin-capability: $AIRPORT_SERVICE_ADMIN_TOKEN"
+```
 
 ## Devices
 
@@ -389,6 +442,9 @@ device, and removes it from future listings and from grantees' shared-device
 lists. `404` if the id is malformed or does not belong to this account.
 
 ```bash
+A device in another owner's scope is `403 owner_mismatch`; a device in the same
+scope that belongs to another account is `404`, exactly as before.
+
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE_URL/api/v1/devices/$DEVICE_ID" \
   -H "authorization: Bearer $TOKEN"
 ```

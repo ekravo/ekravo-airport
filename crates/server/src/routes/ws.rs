@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, watch};
 use crate::auth::sha256_hex;
 use crate::crypto::public_key_fingerprint;
 use crate::error::ApiError;
+use crate::owner::OwnerScope;
 use crate::ratelimit::TokenBucket;
 use crate::registry::ConnHandle;
 use crate::routes::client_ip;
@@ -110,16 +111,27 @@ pub async fn connect(
         _ => return Err(ApiError::unauthorized("ticket is invalid")),
     };
 
-    store::user_by_id(&state.pool, &row.user_id)
+    let user = store::user_by_id(&state.pool, &row.user_id)
         .await?
         .filter(|user| user.disabled == 0)
         .ok_or_else(|| ApiError::unauthorized("account is not active"))?;
+
+    // The ticket carries the scope it was minted with: the account's owner, plus
+    // whether the admin capability was presented then (the upgrade request
+    // cannot carry the header itself). A device socket may only be opened by a
+    // caller whose scope contains the device's owner, so a cross-owner
+    // connection is refused at the handshake instead of exposing a mailbox.
+    let identity = user.owner_identity();
+    let owner = OwnerScope::new(identity.subject, identity.kind, row.admin != 0);
+    if let Some(device) = &device {
+        owner.require(&device.owner_subject)?;
+    }
 
     let max = state.config.max_frame_bytes;
     Ok(ws
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run_socket(state, socket, row, role, device)))
+        .on_upgrade(move |socket| run_socket(state, socket, row, role, device, owner)))
 }
 
 /// One connection: a bounded writer queue, a heartbeat, and the frame loop.
@@ -129,6 +141,7 @@ async fn run_socket(
     ticket: TicketRow,
     role: ConnectionKind,
     device: Option<DeviceRow>,
+    owner: OwnerScope,
 ) {
     // The account cap is enforced when the socket is established, not only when
     // a ticket is requested: a burst of tickets must not exceed the limit just
@@ -157,6 +170,8 @@ async fn run_socket(
     let connection_id = new_id("conn");
     let device_id = ticket.device_id.clone();
     let device_name = device.as_ref().map(|device| device.name.clone());
+    // The owner of the device this socket speaks for, used to scope presence.
+    let device_owner = device.as_ref().map(|device| device.owner_subject.clone());
     let mut shutdown = state.shutdown_signal();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(state.config.max_queue_depth.clamp(16, 4096));
@@ -165,6 +180,7 @@ async fn run_socket(
         connection_id.clone(),
         role,
         ticket.user_id.clone(),
+        owner,
         device_id.clone(),
         device_name,
         tx.clone(),
@@ -191,6 +207,7 @@ async fn run_socket(
         state: Arc::clone(&state),
         connection_id: connection_id.clone(),
         user_id: ticket.user_id.clone(),
+        owner_subject: device_owner.clone(),
         device_id: device_id.clone(),
     };
 
@@ -222,7 +239,13 @@ async fn run_socket(
     let mut high_water = 0i64;
     if let Some(device_id) = &device_id {
         let _ = store::touch_device(&state.pool, device_id).await;
-        broadcast_presence(&state, &ticket.user_id, device_id, PresenceStatus::Online);
+        broadcast_presence(
+            &state,
+            &ticket.user_id,
+            device_owner.as_deref(),
+            device_id,
+            PresenceStatus::Online,
+        );
         // The initial replay legitimately starts at zero: it re-sends every
         // unacknowledged row, including rows delivered on a previous socket.
         let fingerprint = recipient_fingerprint(&handle);
@@ -355,6 +378,9 @@ struct UnregisterOnDrop {
     state: Arc<AppState>,
     connection_id: String,
     user_id: String,
+    /// The owner of the device this socket spoke for, so the offline frame is
+    /// scoped exactly like the online one.
+    owner_subject: Option<String>,
     device_id: Option<String>,
 }
 
@@ -378,12 +404,19 @@ impl Drop for UnregisterOnDrop {
         };
         let state = Arc::clone(&self.state);
         let user_id = self.user_id.clone();
+        let owner_subject = self.owner_subject.clone();
         runtime.spawn(async move {
             let _ = store::touch_device(&state.pool, &device_id).await;
             // Re-check after the await: a reconnect may have registered while
             // the touch was in flight.
             if state.registry.device(&device_id).is_none() {
-                broadcast_presence(&state, &user_id, &device_id, PresenceStatus::Offline);
+                broadcast_presence(
+                    &state,
+                    &user_id,
+                    owner_subject.as_deref(),
+                    &device_id,
+                    PresenceStatus::Offline,
+                );
             }
         });
     }
@@ -691,13 +724,14 @@ fn workload_of(handle: &ConnHandle) -> String {
 /// share instead of treating it as a permanent `forbidden`.
 fn grant_error(error: StoreError) -> (ErrorCode, String) {
     match error {
-        StoreError::GrantExpired => (
-            ErrorCode::GrantExpired,
-            "the grant has expired".to_string(),
-        ),
+        StoreError::GrantExpired => (ErrorCode::GrantExpired, "the grant has expired".to_string()),
         StoreError::GrantAudienceMismatch => (
             ErrorCode::GrantAudienceMismatch,
             "the grant is bound to a different workload".to_string(),
+        ),
+        StoreError::OwnerMismatch => (
+            ErrorCode::OwnerMismatch,
+            "the resource belongs to a different owner".to_string(),
         ),
         StoreError::Sqlx(error) => db_error(error),
         StoreError::MailboxFull | StoreError::DeviceUnavailable => internal(),
@@ -721,18 +755,27 @@ async fn route_to_device(
             )
         })?;
 
-    if device.user_id != origin.user_id {
+    // A device in another owner's scope is a scope violation, not a grant
+    // question, so it answers `owner_mismatch`. An admin service caller keeps
+    // today's shared-account behaviour and delivers without a grant; every
+    // other cross-account send still needs one.
+    if device.user_id != origin.user_id && !origin.owner.is_admin() {
+        if !origin.owner.can_access(&device.owner_subject) {
+            return Err((
+                ErrorCode::OwnerMismatch,
+                "the device belongs to another owner".to_string(),
+            ));
+        }
         let workload = workload_of(origin);
-        let grant =
-            store::active_grant(&state.pool, &device.id, &origin.user_id, Some(&workload))
-                .await
-                .map_err(grant_error)?
-                .ok_or_else(|| {
-                    (
-                        ErrorCode::Forbidden,
-                        "you do not have access to this device".to_string(),
-                    )
-                })?;
+        let grant = store::active_grant(&state.pool, &device.id, &origin.user_id, Some(&workload))
+            .await
+            .map_err(grant_error)?
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Forbidden,
+                    "you do not have access to this device".to_string(),
+                )
+            })?;
         let patterns: Vec<String> = serde_json::from_str(&grant.allowed_events).unwrap_or_default();
         if !event_allowed(&patterns, &message.event) {
             return Err((
@@ -822,7 +865,9 @@ async fn route_to_device(
         // An insert cannot produce these, but the mapping stays exhaustive so
         // a future StoreError variant is a compile error instead of a silent
         // `internal`.
-        StoreError::GrantExpired | StoreError::GrantAudienceMismatch => grant_error(error),
+        StoreError::GrantExpired
+        | StoreError::GrantAudienceMismatch
+        | StoreError::OwnerMismatch => grant_error(error),
         StoreError::Sqlx(error) => db_error(error),
     })?;
 
@@ -884,6 +929,15 @@ async fn route_to_connection(
 
     let allowed = if origin.user_id == target.user_id {
         true
+    } else if origin.owner.is_admin() {
+        // An admin service caller may reach any live connection, which is the
+        // shared-account behaviour this endpoint had before the owner model.
+        true
+    } else if !origin.owner.can_access(&target.owner.subject) {
+        return Err((
+            ErrorCode::OwnerMismatch,
+            "the target connection belongs to another owner".to_string(),
+        ));
     } else if let Some(device_id) = &origin.device_id {
         // Cross-account delivery to a live connection is bounded by the same
         // grant that bounds a mailbox delivery. Checking only that a grant
@@ -911,10 +965,7 @@ async fn route_to_connection(
         ));
     }
 
-    let recipient_fingerprint = target
-        .public_key()
-        .as_deref()
-        .map(public_key_fingerprint);
+    let recipient_fingerprint = target.public_key().as_deref().map(public_key_fingerprint);
     let frame = RelayedMessage::new(
         new_id("msg"),
         message.msg_id.clone(),
@@ -1114,12 +1165,20 @@ async fn replay_mailbox(
 fn broadcast_presence(
     state: &Arc<AppState>,
     user_id: &str,
+    owner_subject: Option<&str>,
     device_id: &str,
     status: PresenceStatus,
 ) {
+    // No owner means no device (a client ticket), and a client connection has no
+    // presence to report.
+    let Some(owner_subject) = owner_subject else {
+        return;
+    };
     let frame = PresenceFrame::new(device_id.to_string(), status, now_secs());
     if let Ok(text) = encode_frame(&frame) {
-        state.registry.broadcast_clients(user_id, &text, None);
+        state
+            .registry
+            .broadcast_presence(user_id, owner_subject, &text, None);
     }
 }
 
@@ -1165,6 +1224,7 @@ mod tests {
                 ConnectionKind::Client
             },
             "user_test".to_string(),
+            OwnerScope::new("owner_test", crate::owner::OwnerKind::User, false),
             device_id.map(str::to_string),
             None,
             tx,
@@ -1235,6 +1295,7 @@ mod tests {
             state: Arc::clone(&state),
             connection_id: "conn_panic".to_string(),
             user_id: "user_test".to_string(),
+            owner_subject: None,
             device_id: None,
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1258,6 +1319,7 @@ mod tests {
             state: Arc::clone(&state),
             connection_id: "conn_old".to_string(),
             user_id: "user_test".to_string(),
+            owner_subject: Some("owner_test".to_string()),
             device_id: Some("dev_1".to_string()),
         };
         drop(guard);

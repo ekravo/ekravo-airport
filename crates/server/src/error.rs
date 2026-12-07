@@ -45,6 +45,14 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
 
+    /// The caller is authenticated but the resource lives in another owner's
+    /// scope. Deliberately distinct from `not_found`: hiding a cross-owner
+    /// resource as missing made an authorization bug indistinguishable from a
+    /// typo, which is exactly what audit A-04 asked to fix.
+    pub fn owner_mismatch(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "owner_mismatch", message)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
     }

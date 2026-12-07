@@ -76,7 +76,7 @@ fn create_parent_directory(url: &str) -> anyhow::Result<()> {
 }
 
 /// Current schema revision, recorded in SQLite's `user_version`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Bring the database up to `SCHEMA_VERSION`.
 ///
@@ -168,6 +168,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
+    (6, MIGRATION_V6),
 ];
 
 /// Schema version 1: the original table set. Statements are idempotent, so this
@@ -432,6 +433,58 @@ ALTER TABLE grants ADD COLUMN workload TEXT;
 ALTER TABLE grants ADD COLUMN audience TEXT;
 CREATE INDEX IF NOT EXISTS grants_expiry
     ON grants(expires_at) WHERE expires_at IS NOT NULL;
+"#;
+
+/// Schema version 6: the per-owner authorization boundary (audit A-04).
+///
+/// Every account gains an owner identity: `owner_subject` (an opaque Ekravo
+/// user or tenant id) and `owner_kind` (`user`, `tenant`, or `service`). A
+/// device inherits its account's identity, and every grant and mailbox row is
+/// bound to the owner subject of the device it belongs to.
+///
+/// Existing rows are backfilled as one shared `service` owner named
+/// `legacy-service`, which is exactly today's deployment: one Website service
+/// account owns every device, so the only boundary between two Ekravo users is
+/// the Website's own map. Keeping every pre-v6 account in one scope means an
+/// upgrade changes no behaviour: existing grants do not suddenly cross an owner
+/// boundary, and the shared account keeps working without the admin capability.
+/// New rows written by this build always name their owner explicitly; the
+/// column defaults exist only so the backfill can run and are documented as a
+/// migration artefact, never as an intended value for a new row.
+///
+/// `tickets.admin` records whether the admin capability was presented when the
+/// ticket was minted. A WebSocket upgrade cannot carry the header, so without
+/// this column a service caller's cross-owner scope would be lost between
+/// `POST /tickets` and `GET /v1/connect`.
+const MIGRATION_V6: &str = r#"
+ALTER TABLE users ADD COLUMN owner_subject TEXT NOT NULL DEFAULT 'legacy-service';
+ALTER TABLE users ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'service';
+ALTER TABLE devices ADD COLUMN owner_subject TEXT NOT NULL DEFAULT 'legacy-service';
+ALTER TABLE devices ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'service';
+ALTER TABLE grants ADD COLUMN owner_subject TEXT NOT NULL DEFAULT 'legacy-service';
+ALTER TABLE messages ADD COLUMN owner_subject TEXT NOT NULL DEFAULT 'legacy-service';
+ALTER TABLE tickets ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;
+
+UPDATE devices SET
+    owner_subject = COALESCE(
+        (SELECT users.owner_subject FROM users WHERE users.id = devices.user_id),
+        owner_subject),
+    owner_kind = COALESCE(
+        (SELECT users.owner_kind FROM users WHERE users.id = devices.user_id),
+        owner_kind);
+
+UPDATE grants SET owner_subject = COALESCE(
+    (SELECT devices.owner_subject FROM devices WHERE devices.id = grants.device_id),
+    owner_subject);
+
+UPDATE messages SET owner_subject = COALESCE(
+    (SELECT devices.owner_subject FROM devices WHERE devices.id = messages.target_device_id),
+    owner_subject);
+
+CREATE INDEX IF NOT EXISTS users_owner ON users(owner_subject);
+CREATE INDEX IF NOT EXISTS devices_owner ON devices(owner_subject, created_at);
+CREATE INDEX IF NOT EXISTS grants_owner_subject ON grants(owner_subject, created_at);
+CREATE INDEX IF NOT EXISTS messages_owner ON messages(owner_subject, target_device_id);
 "#;
 
 #[cfg(test)]
@@ -741,6 +794,148 @@ mod tests {
         .await
         .expect("indexes");
         assert_eq!(indexes, vec!["grants_expiry".to_string()]);
+    }
+
+    /// A database written by the version 5 binary: the baseline plus v2-v5.
+    async fn version_five_pool() -> SqlitePool {
+        let pool = memory_pool().await;
+        sqlx::raw_sql(BASELINE)
+            .execute(&pool)
+            .await
+            .expect("baseline schema");
+        for step in [MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5] {
+            sqlx::raw_sql(step)
+                .execute(&pool)
+                .await
+                .expect("migration step");
+        }
+        sqlx::query("PRAGMA user_version = 5")
+            .execute(&pool)
+            .await
+            .expect("version marker");
+        pool
+    }
+
+    /// A v5 instance is today's deployment: one shared Website service account
+    /// owns every device. The owner migration must backfill every row as that
+    /// one `service` scope, so an upgrade changes no authorization decision, and
+    /// must leave every pre-existing device, grant, and mailbox row reachable.
+    #[tokio::test]
+    async fn a_version_five_database_backfills_every_row_as_the_legacy_service_owner() {
+        let pool = version_five_pool().await;
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, created_at)
+             VALUES ('usr_owner', 'owner@example.com', 'hash', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("owner");
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, created_at)
+             VALUES ('usr_guest', 'guest@example.com', 'hash', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("guest");
+        sqlx::query(
+            "INSERT INTO devices
+             (id, user_id, name, credential_hash, credential_prefix, created_at)
+             VALUES ('dev_legacy', 'usr_owner', 'Legacy', 'hash', 'prefix', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("device");
+        sqlx::query(
+            "INSERT INTO grants
+             (id, device_id, owner_user_id, grantee_user_id, label, allowed_events,
+              created_at, revoked_at)
+             VALUES ('grant_legacy', 'dev_legacy', 'usr_owner', 'usr_guest', 'legacy',
+                     '[\"*\"]', 1, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("grant");
+        sqlx::query(
+            "INSERT INTO messages
+             (id, target_device_id, seq, sender_key, sender_user_id, msg_id,
+              event, content_type, payload, created_at)
+             VALUES ('msg_legacy', 'dev_legacy', 1, 'user:usr_guest', 'usr_guest',
+                     'shared', 'chat.send', 'text', '{}', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("message");
+
+        assert_eq!(version_of(&pool).await, 5);
+        assert!(
+            !columns_of(&pool, "users")
+                .await
+                .contains(&"owner_subject".to_string()),
+            "a v5 database has no owner identity"
+        );
+
+        migrate(&pool).await.expect("upgrade");
+
+        assert_eq!(version_of(&pool).await, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 6, "the owner migration is schema version 6");
+
+        // Every account is one shared service owner, so existing grants keep
+        // working and the shared account keeps its cross-device reach without
+        // presenting the admin capability.
+        let users: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, owner_subject, owner_kind FROM users ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .expect("users");
+        assert_eq!(users.len(), 2);
+        for (id, subject, kind) in &users {
+            assert_eq!(subject, "legacy-service", "user {id} owner subject");
+            assert_eq!(kind, "service", "user {id} owner kind");
+        }
+
+        let (device_subject, device_kind): (String, String) =
+            sqlx::query_as("SELECT owner_subject, owner_kind FROM devices WHERE id = 'dev_legacy'")
+                .fetch_one(&pool)
+                .await
+                .expect("the device must survive the upgrade");
+        assert_eq!(
+            (device_subject.as_str(), device_kind.as_str()),
+            ("legacy-service", "service")
+        );
+
+        let grant_subject: String =
+            sqlx::query_scalar("SELECT owner_subject FROM grants WHERE id = 'grant_legacy'")
+                .fetch_one(&pool)
+                .await
+                .expect("the grant must survive the upgrade");
+        assert_eq!(grant_subject, "legacy-service");
+
+        let (message_subject, seq): (String, i64) =
+            sqlx::query_as("SELECT owner_subject, seq FROM messages WHERE id = 'msg_legacy'")
+                .fetch_one(&pool)
+                .await
+                .expect("the queued message must survive the upgrade");
+        assert_eq!(message_subject, "legacy-service");
+        assert_eq!(seq, 1);
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+             ('users_owner', 'devices_owner', 'grants_owner_subject', 'messages_owner')",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("indexes");
+        assert_eq!(indexes.len(), 4, "missing owner indexes: {indexes:?}");
+
+        // A ticket minted by the old binary has no admin capability.
+        let admin: i64 = sqlx::query_scalar(
+            "SELECT admin FROM tickets WHERE id = (SELECT id FROM tickets LIMIT 1)",
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("tickets")
+        .unwrap_or(0);
+        assert_eq!(admin, 0);
     }
 
     #[tokio::test]
