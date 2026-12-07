@@ -1367,10 +1367,11 @@ pub const DEAD_LETTER_RETENTION_UNACKED: &str = "retention_unacked";
 
 /// Copy the unacked rows a retention batch is about to drop.
 ///
-/// The `ORDER BY id` window is the same one the `DELETE` below uses, and both
-/// run inside one transaction, so the delete can never remove an unacked row
-/// that this statement did not copy first. `INSERT OR REPLACE` keeps a retried
-/// batch idempotent instead of aborting on the primary key.
+/// The `id IN (SELECT ... ORDER BY id LIMIT ?)` window is exactly the one the
+/// `DELETE` below uses, and both run inside one transaction, so the copy and
+/// the delete always cover the same set: no row is copied twice and no row is
+/// deleted before it is preserved. `INSERT OR REPLACE` keeps a retried batch
+/// idempotent instead of aborting on the primary key.
 const DEAD_LETTER_BATCH: &str = r#"
 INSERT OR REPLACE INTO dead_letter (
     id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
@@ -1382,9 +1383,9 @@ SELECT
     sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
     enc, reply_to, created_at, expires_at, delivered_at, acked_at, ?, ?
 FROM messages
-WHERE acked_at IS NULL AND created_at < ?
-ORDER BY id
-LIMIT ?
+WHERE acked_at IS NULL AND id IN (
+    SELECT id FROM messages WHERE created_at < ? ORDER BY id LIMIT ?
+)
 "#;
 
 /// Delete one retention batch. Acked and dead-lettered rows both go; unacked
@@ -1467,7 +1468,7 @@ pub async fn cleanup(
             dead_lettered = moved,
             "retention cleanup batch"
         );
-        if deleted < CLEANUP_BATCH as u64 {
+        if deleted < CLEANUP_BATCH as u64 && moved < CLEANUP_BATCH as u64 {
             break;
         }
         // Let queued inserts take the write lock between batches.

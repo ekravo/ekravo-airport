@@ -674,6 +674,102 @@ async fn cleanup_preserves_unacked_rows_across_batch_boundaries() {
     pool.close().await;
 }
 
+/// A mixed acked/unacked backlog larger than one batch: the copy and the delete
+/// must cover exactly the same window, so no unacked row is counted twice and a
+/// batch that copies more than it deletes still continues the sweep.
+#[tokio::test]
+async fn cleanup_mixed_backlog_moves_each_unacked_row_once() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_mixed", "dev_mixed").await;
+
+    // Alternate acked and unacked rows by id so the delete window and the
+    // unacked-only copy window diverge unless they are the same set.
+    let stale = 1_100;
+    let mut unacked = 0;
+    for index in 0..stale {
+        let id = format!("mixed-{index:04}");
+        let msg_id = format!("mixed-msg-{index:04}");
+        store::insert_message(
+            &pool,
+            NewMessage {
+                id: &id,
+                target_device_id: "dev_mixed",
+                sender_key: "user:usr_mixed",
+                sender_user_id: "usr_mixed",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: &msg_id,
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100_000,
+            },
+        )
+        .await
+        .expect("insert stale row");
+        if index % 2 == 0 {
+            unacked += 1;
+        }
+    }
+    sqlx::query("UPDATE messages SET created_at = 1")
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+    sqlx::query(
+        "UPDATE messages SET acked_at = 2 WHERE CAST(substr(id, 7) AS INTEGER) % 2 = 1",
+    )
+    .execute(&pool)
+    .await
+    .expect("ack the odd rows");
+
+    let counters = RetentionCounters::new();
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .expect("message count");
+    assert_eq!(left, 0, "one sweep drains a mixed backlog completely");
+
+    let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter")
+        .fetch_one(&pool)
+        .await
+        .expect("dead letter count");
+    assert_eq!(
+        preserved, unacked,
+        "exactly the unacked rows are preserved, once each"
+    );
+    assert_eq!(
+        counters.dead_letters(),
+        preserved as u64,
+        "the exported counter must equal the dead-letter table"
+    );
+
+    let acked_preserved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter WHERE acked_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("acked dead letters");
+    assert_eq!(acked_preserved, 0, "an acknowledged row is deleted, not preserved");
+
+    // An idle sweep changes neither the table nor the counter.
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+    assert_eq!(counters.dead_letters(), preserved as u64);
+    let preserved_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter")
+        .fetch_one(&pool)
+        .await
+        .expect("dead letter count");
+    assert_eq!(preserved_after, preserved);
+
+    pool.close().await;
+}
+
 #[tokio::test]
 async fn ack_by_msg_id_clears_the_oldest_duplicate() {
     let database = TempDatabase::new();

@@ -307,15 +307,20 @@ send/receive, grant create/revoke, presence):
 * `GET /devices?all=true` lists every device on the instance and includes each
   device's `owner` object. It requires the admin capability; any other caller
   gets `403`.
-* An account registered without `ownerSubject`/`ownerKind` joins the shared
-  `legacy-service` scope, which is the pre-A-04 deployment: one Website service
-  account owns every device. Register each Ekravo owner explicitly to get a real
-  boundary.
+* Only the operator may assign an owner identity. `ownerSubject` and
+  `ownerKind` are honoured only when the registration request presents the
+  admin capability; a plain self-registration that supplies either is rejected
+  with `400`. Without an assigned identity a self-registered account is bound
+  to its own user id, so two self-registered accounts are two owners.
+  Operator-driven registration that names no owner keeps the shared
+  `legacy-service` scope of the pre-A-04 deployment.
 
 ```bash
-# One account per Ekravo user: the boundary now lives in Airport.
+# One account per Ekravo user: the boundary now lives in Airport, and only the
+# operator may place the account in that owner's scope.
 curl -s -X POST "$BASE_URL/api/v1/auth/register" \
   -H 'content-type: application/json' \
+  -H "x-airport-admin-capability: $AIRPORT_SERVICE_ADMIN_TOKEN" \
   -d '{"email":"alice@example.com","password":"at least 10 characters",
        "ownerSubject":"ekravo-user-1234","ownerKind":"user"}'
 

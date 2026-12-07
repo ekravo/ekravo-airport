@@ -267,7 +267,7 @@ pub async fn create(
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id, .. }: AuthUser,
+    AuthUser { user_id, owner }: AuthUser,
 ) -> Result<Json<GrantListResponse>, ApiError> {
     let owned_rows = store::grants_owned_by(&state.pool, &user_id).await?;
     let mut owned = Vec::new();
@@ -303,6 +303,12 @@ pub async fn list(
         // cascade, or when an older database still holds one. `devices::shared`
         // already hides those, so the received list must agree.
         if device.revoked_at.is_some() {
+            continue;
+        }
+        // Defence in depth, matching `devices::shared`: a grant is created only
+        // within one owner scope, so this cannot normally fire, but the two
+        // views of the same rows must not disagree if one ever crosses owners.
+        if !owner.can_access(&device.owner_subject) {
             continue;
         }
         let allowed_events = patterns_of(&grant);

@@ -412,7 +412,15 @@ pub async fn revoke(
         .await?
         .ok_or_else(|| ApiError::not_found("device not found"))?;
     owner.require(&device.owner_subject)?;
-    if !store::revoke_device(&state.pool, &user_id, &device_id).await? {
+    // The store update is account-scoped. An admin acting inside another owner's
+    // scope must target that owner's account, or the update matches no row and
+    // the successful scope check is reported as a misleading 404.
+    let account_id = if owner.is_admin() {
+        device.user_id.as_str()
+    } else {
+        user_id.as_str()
+    };
+    if !store::revoke_device(&state.pool, account_id, &device_id).await? {
         return Err(ApiError::not_found("device not found"));
     }
     let frame = encode_frame(&RevokedFrame::new("device was revoked")).ok();
@@ -433,11 +441,16 @@ pub async fn rotate(
         .await?
         .ok_or_else(|| ApiError::not_found("device not found"))?;
     owner.require(&device.owner_subject)?;
+    let account_id = if owner.is_admin() {
+        device.user_id.as_str()
+    } else {
+        user_id.as_str()
+    };
     let credential = new_device_credential();
     let hash = sha256_hex(&credential);
     if !store::rotate_device_credential(
         &state.pool,
-        &user_id,
+        account_id,
         &device_id,
         &hash,
         &secret_prefix(&hash),

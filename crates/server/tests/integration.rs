@@ -25,7 +25,12 @@ struct TestServer {
     state: Arc<AppState>,
 }
 
-async fn spawn_with(config: Config) -> TestServer {
+async fn spawn_with(mut config: Config) -> TestServer {
+    // The harness runs with an operator capability. Registration helpers that
+    // assign an owner identity present it, mirroring a deployment where the
+    // Website account is provisioned by the operator rather than by an
+    // unauthenticated caller.
+    config.service_admin_token = Some(ADMIN_TOKEN.to_string());
     let pool = db::connect(&config.database_url, 1)
         .await
         .expect("database");
@@ -111,19 +116,8 @@ async fn decode(response: reqwest::Response) -> (u16, Value) {
     (status, value)
 }
 
-/// Register, then sign in. `register` deliberately answers the same generic
-/// `202 Accepted` whether or not the address was free, so the session has to
-/// come from `login`.
-async fn register(server: &TestServer, email: &str) -> (String, String) {
-    let (status, body) = post(
-        server,
-        "/api/v1/auth/register",
-        json!({ "email": email, "password": PASSWORD, "displayName": "Test User" }),
-        None,
-    )
-    .await;
-    assert_eq!(status, 202, "registration failed: {body}");
-    assert_eq!(body["status"], "accepted", "generic body: {body}");
+/// Sign in after a registration and return the session credentials.
+async fn sign_in(server: &TestServer, email: &str) -> (String, String) {
     let (status, session) = post(
         server,
         "/api/v1/auth/login",
@@ -139,6 +133,48 @@ async fn register(server: &TestServer, email: &str) -> (String, String) {
             .to_string(),
         session["user"]["id"].as_str().expect("user id").to_string(),
     )
+}
+
+/// Register, then sign in. `register` deliberately answers the same generic
+/// `202 Accepted` whether or not the address was free, so the session has to
+/// come from `login`.
+///
+/// This helper registers as the operator into the shared `legacy-service`
+/// scope, which keeps the pre-A-04 deployment model under test: one Website
+/// service account owns every device. Tests that need a real owner boundary use
+/// [`register_owned`], and tests that need a plain self-registration use
+/// [`register_self`].
+async fn register(server: &TestServer, email: &str) -> (String, String) {
+    let (status, body) = post_with_headers(
+        server,
+        "/api/v1/auth/register",
+        json!({
+            "email": email,
+            "password": PASSWORD,
+            "displayName": "Test User",
+            "ownerSubject": "legacy-service",
+            "ownerKind": "service",
+        }),
+        &[("x-airport-admin-capability", ADMIN_TOKEN)],
+    )
+    .await;
+    assert_eq!(status, 202, "registration failed: {body}");
+    assert_eq!(body["status"], "accepted", "generic body: {body}");
+    sign_in(server, email).await
+}
+
+/// Plain self-registration: no operator capability and no owner claim, so the
+/// account is bound to its own user id and gets its own owner scope.
+async fn register_self(server: &TestServer, email: &str) -> (String, String) {
+    let (status, body) = post(
+        server,
+        "/api/v1/auth/register",
+        json!({ "email": email, "password": PASSWORD, "displayName": "Self" }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 202, "registration failed: {body}");
+    sign_in(server, email).await
 }
 
 async fn pair_device(server: &TestServer, token: &str, name: &str) -> (String, String) {
@@ -3366,14 +3402,15 @@ async fn spawn_with_admin_capability() -> TestServer {
     spawn_with(config).await
 }
 
-/// Register an account with an explicit owner identity, then sign in.
+/// Register an account with an explicit owner identity, as the operator would,
+/// then sign in.
 async fn register_owned(
     server: &TestServer,
     email: &str,
     subject: &str,
     kind: &str,
 ) -> (String, String) {
-    let (status, body) = post(
+    let (status, body) = post_with_headers(
         server,
         "/api/v1/auth/register",
         json!({
@@ -3383,25 +3420,11 @@ async fn register_owned(
             "ownerSubject": subject,
             "ownerKind": kind,
         }),
-        None,
+        &[("x-airport-admin-capability", ADMIN_TOKEN)],
     )
     .await;
     assert_eq!(status, 202, "registration failed: {body}");
-    let (status, session) = post(
-        server,
-        "/api/v1/auth/login",
-        json!({ "email": email, "password": PASSWORD }),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "sign-in after registration failed: {session}");
-    (
-        session["accessToken"]
-            .as_str()
-            .expect("access token")
-            .to_string(),
-        session["user"]["id"].as_str().expect("user id").to_string(),
-    )
+    sign_in(server, email).await
 }
 
 async fn get_as_admin(server: &TestServer, path: &str, token: &str) -> (u16, Value) {
@@ -3421,6 +3444,17 @@ async fn post_as_admin(server: &TestServer, path: &str, body: Value, token: &str
         .bearer_auth(token)
         .header("x-airport-admin-capability", ADMIN_TOKEN)
         .json(&body)
+        .send()
+        .await
+        .expect("request");
+    decode(response).await
+}
+
+async fn delete_as_admin(server: &TestServer, path: &str, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .delete(format!("{}{path}", server.http))
+        .bearer_auth(token)
+        .header("x-airport-admin-capability", ADMIN_TOKEN)
         .send()
         .await
         .expect("request");
@@ -3645,7 +3679,7 @@ async fn a_service_caller_with_the_admin_capability_acts_across_owners() {
     );
 }
 
-/// An account registered without an owner identity keeps the pre-A-04
+/// Operator-driven registration without an owner identity keeps the pre-A-04
 /// behaviour: it joins the shared service scope, so a grant between two such
 /// accounts still works.
 #[tokio::test]
@@ -3670,4 +3704,201 @@ async fn default_registration_keeps_the_shared_service_scope() {
     let (status, shared) = get(&server, "/api/v1/devices/shared", Some(&guest)).await;
     assert_eq!(status, 200);
     assert_eq!(shared["devices"].as_array().expect("shared").len(), 1);
+}
+
+/// Registration must not let an unauthenticated caller assert another tenant's
+/// owner subject. Without the capability the claim is rejected outright, and a
+/// plain account that does register lands in its own scope and cannot touch
+/// another account's device.
+#[tokio::test]
+async fn registration_cannot_assert_a_foreign_owner_subject() {
+    let server = spawn().await;
+
+    // A caller that names an owner without the operator capability is rejected.
+    let (status, body) = post(
+        &server,
+        "/api/v1/auth/register",
+        json!({
+            "email": "intruder@example.com",
+            "password": PASSWORD,
+            "ownerSubject": "ekravo-user-victim",
+            "ownerKind": "user",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+
+    // The rejected attempt created nothing.
+    let (status, _) = post(
+        &server,
+        "/api/v1/auth/login",
+        json!({ "email": "intruder@example.com", "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // `ownerKind` alone is the same claim and is rejected the same way.
+    let (status, body) = post(
+        &server,
+        "/api/v1/auth/register",
+        json!({
+            "email": "intruder@example.com",
+            "password": PASSWORD,
+            "ownerKind": "service",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // A plain self-registration lands in its own scope: it can neither read,
+    // revoke, rotate nor grant another account's device.
+    let (victim, _) =
+        register_owned(&server, "victim@example.com", "ekravo-user-victim", "user").await;
+    let (victim_device, _) = pair_device(&server, &victim, "Victim's laptop").await;
+    let (intruder, _) = register_self(&server, "intruder@example.com").await;
+
+    let (status, body) = get(&server, "/api/v1/devices", Some(&intruder)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["devices"].as_array().expect("devices").is_empty(),
+        "a self-registered account must not see another owner's devices: {body}"
+    );
+
+    let (status, body) = delete(
+        &server,
+        &format!("/api/v1/devices/{victim_device}"),
+        &intruder,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    let (status, body) = post(
+        &server,
+        &format!("/api/v1/devices/{victim_device}/rotate"),
+        json!({}),
+        Some(&intruder),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": victim_device,
+            "granteeEmail": "intruder@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&intruder),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // The victim's device is still live and still visible to its owner.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&victim)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
+}
+
+/// The admin capability must work on the incident-response paths, not only on
+/// reads: a service caller with the capability revokes and rotates another
+/// owner's device, while the same caller without it gets `owner_mismatch`.
+#[tokio::test]
+async fn an_admin_can_revoke_and_rotate_another_owners_device() {
+    let server = spawn_with_admin_capability().await;
+    let (service, _) = register_owned(&server, "ops@example.com", "website", "service").await;
+    let (bob, _) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _) = pair_device(&server, &bob, "Bob's laptop").await;
+
+    // Without the capability the service account is confined.
+    let (status, body) = delete(
+        &server,
+        &format!("/api/v1/devices/{bob_device}"),
+        &service,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+    let (status, body) = post(
+        &server,
+        &format!("/api/v1/devices/{bob_device}/rotate"),
+        json!({}),
+        Some(&service),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // With the capability the rotation applies to Bob's device, not the
+    // admin's account, so it answers 200 instead of the old misleading 404.
+    let (status, body) = post_as_admin(
+        &server,
+        &format!("/api/v1/devices/{bob_device}/rotate"),
+        json!({}),
+        &service,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["device"]["id"], bob_device.as_str(), "{body}");
+
+    // And the revoke succeeds the same way.
+    let (status, body) = delete_as_admin(
+        &server,
+        &format!("/api/v1/devices/{bob_device}"),
+        &service,
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+
+    // The revoke is durable: Bob's device is gone from his list.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&bob)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["devices"].as_array().expect("devices").is_empty(),
+        "the revoked device must disappear for its owner: {body}"
+    );
+}
+
+/// A grant may join two accounts of the same owner (a tenant and one of its
+/// members). That is the branch a per-account registration would otherwise
+/// make unreachable, and both grant views must agree on it.
+#[tokio::test]
+async fn a_grant_between_two_accounts_in_one_owner_scope_is_received() {
+    let server = spawn().await;
+    let (tenant, _) =
+        register_owned(&server, "tenant-admin@example.com", "ekravo-tenant-x", "tenant").await;
+    let (member, _) =
+        register_owned(&server, "tenant-member@example.com", "ekravo-tenant-x", "user").await;
+    let (device_id, _) = pair_device(&server, &tenant, "Tenant printer").await;
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "tenant-member@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&tenant),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    let (status, body) = get(&server, "/api/v1/grants", Some(&member)).await;
+    assert_eq!(status, 200, "{body}");
+    let received = body["received"].as_array().expect("received");
+    assert_eq!(received.len(), 1, "{body}");
+    assert_eq!(received[0]["deviceId"], device_id.as_str(), "{body}");
+
+    let (status, body) = get(&server, "/api/v1/devices/shared", Some(&member)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
 }

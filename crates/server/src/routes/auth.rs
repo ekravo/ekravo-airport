@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{hash_password, issue_access_token, new_secret, sha256_hex, verify_password};
 use crate::error::{is_unique_violation, ApiError};
 use crate::extract::{ApiJson, AuthUser};
-use crate::owner::{clean_owner_kind, clean_owner_subject, OwnerIdentity};
+use crate::owner::{
+    admin_capability_presented, clean_owner_kind, clean_owner_subject, OwnerIdentity, OwnerKind,
+};
 use crate::routes::client_ip;
 use crate::state::AppState;
 use crate::store::{self, UserRow};
@@ -25,12 +27,14 @@ pub struct RegisterRequest {
     pub email: String,
     pub password: String,
     pub display_name: Option<String>,
-    /// The Ekravo owner this account acts for. Omitted means the account joins
-    /// the shared `legacy-service` scope, which is the pre-A-04 behaviour: one
-    /// Website service account owns every device.
+    /// The Ekravo owner this account acts for. Honoured only when the request
+    /// presents the admin capability; a plain self-registration that supplies
+    /// it is rejected. Omitted on a self-registration binds the account to its
+    /// own user id, and omitted on an operator-driven registration keeps the
+    /// pre-A-04 shared `legacy-service` scope.
     pub owner_subject: Option<String>,
-    /// `user`, `tenant`, or `service`. Defaults to `service` when no owner is
-    /// named (the legacy scope) and to `user` when only a subject is named.
+    /// `user`, `tenant`, or `service`. Only honoured alongside the admin
+    /// capability, with the same defaults as `owner_subject`.
     pub owner_kind: Option<String>,
 }
 
@@ -223,21 +227,35 @@ pub async fn register(
     let user_id = new_id("usr");
     // The owner identity is fixed at registration: a later request cannot move
     // an existing account into another owner's scope, because the duplicate
-    // branch below keeps the stored row untouched. A caller that names only a
-    // subject gets the narrowest kind (`user`); a caller that names only a kind
-    // gets its own account id as the subject.
-    let owner = match (
-        request.owner_subject.as_deref(),
-        request.owner_kind.as_deref(),
-    ) {
-        (Some(subject), Some(kind)) => {
-            OwnerIdentity::new(clean_owner_subject(subject)?, clean_owner_kind(kind)?)
+    // branch below keeps the stored row untouched.
+    //
+    // An owner identity is an authorization claim, so only the operator may
+    // assert one. `ownerSubject`/`ownerKind` are honoured only when the request
+    // presents the admin capability; a plain self-registration that names an
+    // owner is rejected instead of silently joining another tenant's scope.
+    // Without a claim, a self-registration is bound to its own account id, the
+    // narrowest scope. Operator-driven registration that names no owner keeps
+    // the pre-A-04 shared `legacy-service` scope.
+    let admin = admin_capability_presented(&headers, state.config.service_admin_token.as_deref());
+    let owner = if admin {
+        match (
+            request.owner_subject.as_deref(),
+            request.owner_kind.as_deref(),
+        ) {
+            (Some(subject), Some(kind)) => {
+                OwnerIdentity::new(clean_owner_subject(subject)?, clean_owner_kind(kind)?)
+            }
+            (Some(subject), None) => OwnerIdentity::new(clean_owner_subject(subject)?, OwnerKind::User),
+            (None, Some(kind)) => OwnerIdentity::new(user_id.clone(), clean_owner_kind(kind)?),
+            (None, None) => OwnerIdentity::legacy_service(),
         }
-        (Some(subject), None) => {
-            OwnerIdentity::new(clean_owner_subject(subject)?, crate::owner::OwnerKind::User)
+    } else {
+        if request.owner_subject.is_some() || request.owner_kind.is_some() {
+            return Err(ApiError::bad_request(
+                "ownerSubject and ownerKind require the admin capability",
+            ));
         }
-        (None, Some(kind)) => OwnerIdentity::new(user_id.clone(), clean_owner_kind(kind)?),
-        (None, None) => OwnerIdentity::legacy_service(),
+        OwnerIdentity::user(user_id.clone())
     };
 
     // Both branches below answer with the identical `202 Accepted` body. The
