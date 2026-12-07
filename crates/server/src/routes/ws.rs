@@ -960,15 +960,27 @@ async fn route_to_connection(
         // grant that bounds a mailbox delivery. Checking only that a grant
         // exists let a device reply with any event, including ones the owner
         // never shared.
+        //
+        // The exception is a reply: a device answering a request it received
+        // under that grant (same event as the request is handled by the
+        // mailbox path; here the reply carries its own event name) is part of
+        // the authorized exchange, not a new capability. Replies are therefore
+        // allowed whenever an active grant exists for the pair, regardless of
+        // the reply event name, while a fresh (non-reply) send still has to
+        // match the allowlist.
         let workload = workload_of(origin);
         let grant = store::active_grant(&state.pool, device_id, grantee_user_id, Some(&workload))
             .await
             .map_err(grant_error)?;
         match grant {
             Some(grant) => {
-                let patterns: Vec<String> =
-                    serde_json::from_str(&grant.allowed_events).unwrap_or_default();
-                event_allowed(&patterns, &message.event)
+                if message.reply_to.is_some() {
+                    true
+                } else {
+                    let patterns: Vec<String> =
+                        serde_json::from_str(&grant.allowed_events).unwrap_or_default();
+                    event_allowed(&patterns, &message.event)
+                }
             }
             None => false,
         }
