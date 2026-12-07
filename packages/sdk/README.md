@@ -246,3 +246,33 @@ fresh single-use ticket each time. Concurrent 401 responses share one
 refresh-token rotation, so two requests cannot revoke the token family by
 racing. Reconnection is skipped entirely when `autoReconnect: false` or after a
 fatal error.
+
+## Releasing
+
+Publishing is CI-only: never run `npm publish` from a workstation. The registry
+token lives in the `NPM_TOKEN` repository secret, and `--provenance` is signed
+with the workflow's GitHub OIDC identity, so a local publish would either fail or
+ship an unattested tarball.
+
+1. Bump `version` in `packages/sdk/package.json` and commit it.
+2. Tag that same commit and push the tag:
+
+   ```bash
+   git tag sdk-v0.1.1 && git push origin sdk-v0.1.1
+   ```
+
+3. `.github/workflows/publish-sdk.yml` runs `npm ci`, `npm run build`,
+   `npm test`, rejects a tag that disagrees with `package.json`, and then runs
+   `npm publish --provenance --access public`. Nothing reaches the registry
+   unless the tag, the build, and the suite all agree.
+
+`prepublishOnly` re-runs the build and the suite, so an unbuilt or failing tree
+cannot be published even if the workflow is edited later.
+
+To rehearse without uploading, run the workflow manually (`workflow_dispatch`).
+Its `dry-run` input defaults to `true`, which publishes with `--dry-run`; set it
+to `false` only for a deliberate manual publish.
+
+Consumers pin a version. The Ekravo website vendors the `src` tree and refreshes
+it with `npm run sync:airport-sdk` (see `apps/server/src/airport/sdk/VENDORED.md`
+in that repository), so a release here is what a website sync picks up.

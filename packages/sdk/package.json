@@ -12,7 +12,13 @@
   "bugs": {
     "url": "https://github.com/ekravo/ekravo-airport/issues"
   },
-  "keywords": ["websocket", "relay", "e2ee", "tunnel", "ekravo"],
+  "keywords": [
+    "websocket",
+    "relay",
+    "e2ee",
+    "tunnel",
+    "ekravo"
+  ],
   "publishConfig": {
     "access": "public"
   },
@@ -25,13 +31,17 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist", "README.md", "LICENSE"],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
-    "prepublishOnly": "npm test"
+    "prepublishOnly": "npm run build && npm test"
   },
   "dependencies": {
     "@noble/ciphers": "^1.0.0",
