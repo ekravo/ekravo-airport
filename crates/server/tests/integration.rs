@@ -3814,17 +3814,11 @@ async fn registration_cannot_assert_a_foreign_owner_subject() {
 async fn an_admin_can_revoke_and_rotate_another_owners_device() {
     let server = spawn_with_admin_capability().await;
     let (service, _) = register_owned(&server, "ops@example.com", "website", "service").await;
-    let (bob, _) =
-        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob, _) = register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
     let (bob_device, _) = pair_device(&server, &bob, "Bob's laptop").await;
 
     // Without the capability the service account is confined.
-    let (status, body) = delete(
-        &server,
-        &format!("/api/v1/devices/{bob_device}"),
-        &service,
-    )
-    .await;
+    let (status, body) = delete(&server, &format!("/api/v1/devices/{bob_device}"), &service).await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
     let (status, body) = post(
@@ -3850,12 +3844,8 @@ async fn an_admin_can_revoke_and_rotate_another_owners_device() {
     assert_eq!(body["device"]["id"], bob_device.as_str(), "{body}");
 
     // And the revoke succeeds the same way.
-    let (status, body) = delete_as_admin(
-        &server,
-        &format!("/api/v1/devices/{bob_device}"),
-        &service,
-    )
-    .await;
+    let (status, body) =
+        delete_as_admin(&server, &format!("/api/v1/devices/{bob_device}"), &service).await;
     assert_eq!(status, 204, "{body}");
 
     // The revoke is durable: Bob's device is gone from his list.
@@ -3873,10 +3863,20 @@ async fn an_admin_can_revoke_and_rotate_another_owners_device() {
 #[tokio::test]
 async fn a_grant_between_two_accounts_in_one_owner_scope_is_received() {
     let server = spawn().await;
-    let (tenant, _) =
-        register_owned(&server, "tenant-admin@example.com", "ekravo-tenant-x", "tenant").await;
-    let (member, _) =
-        register_owned(&server, "tenant-member@example.com", "ekravo-tenant-x", "user").await;
+    let (tenant, _) = register_owned(
+        &server,
+        "tenant-admin@example.com",
+        "ekravo-tenant-x",
+        "tenant",
+    )
+    .await;
+    let (member, _) = register_owned(
+        &server,
+        "tenant-member@example.com",
+        "ekravo-tenant-x",
+        "user",
+    )
+    .await;
     let (device_id, _) = pair_device(&server, &tenant, "Tenant printer").await;
 
     let (status, body) = post(

@@ -245,7 +245,9 @@ pub async fn register(
             (Some(subject), Some(kind)) => {
                 OwnerIdentity::new(clean_owner_subject(subject)?, clean_owner_kind(kind)?)
             }
-            (Some(subject), None) => OwnerIdentity::new(clean_owner_subject(subject)?, OwnerKind::User),
+            (Some(subject), None) => {
+                OwnerIdentity::new(clean_owner_subject(subject)?, OwnerKind::User)
+            }
             (None, Some(kind)) => OwnerIdentity::new(user_id.clone(), clean_owner_kind(kind)?),
             (None, None) => OwnerIdentity::legacy_service(),
         }

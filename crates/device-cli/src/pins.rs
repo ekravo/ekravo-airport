@@ -218,7 +218,8 @@ mod tests {
         assert_eq!(pins.get("dev_2"), Some(&FINGERPRINT.to_string()));
 
         // The same key on a later message is accepted without re-pinning.
-        let again = check_peer_key(&mut pins, "dev_2", KEY, None).expect("a pinned key is accepted");
+        let again =
+            check_peer_key(&mut pins, "dev_2", KEY, None).expect("a pinned key is accepted");
         assert!(!again.newly_pinned);
         assert_eq!(again.public_key, KEY);
     }

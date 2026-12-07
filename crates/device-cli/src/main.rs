@@ -185,10 +185,7 @@ fn status() -> Result<()> {
     println!("server:      {}", config.server);
     println!("device:      {} ({})", config.device_name, config.device_id);
     println!("public key:  {}…", public_key_preview(&config.public_key));
-    println!(
-        "fingerprint: {}",
-        pins::fingerprint(&config.public_key)
-    );
+    println!("fingerprint: {}", pins::fingerprint(&config.public_key));
     println!("credential:  stored");
     println!("pinned peers: {}", config.peer_keys.len());
     Ok(())
@@ -1023,19 +1020,19 @@ async fn handle_message(
     // Decode and build the answer *before* acknowledging: an ack retires the
     // message from the server's queue, so acknowledging a frame this client
     // cannot process would drop it neither retried nor reported.
-    let (plaintext, reply) = match prepare_message(frame, keys, &msg_id, &event, peer_key.as_deref())
-    {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            // A pin created for a frame that never decoded is not kept: the
-            // peer has not completed a successful exchange yet, and persisting
-            // it would let a single forged frame pin a key forever.
-            if let Some(peer) = peer.as_ref().filter(|peer| peer.newly_pinned) {
-                config.peer_keys.remove(&peer.peer_id);
+    let (plaintext, reply) =
+        match prepare_message(frame, keys, &msg_id, &event, peer_key.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // A pin created for a frame that never decoded is not kept: the
+                // peer has not completed a successful exchange yet, and persisting
+                // it would let a single forged frame pin a key forever.
+                if let Some(peer) = peer.as_ref().filter(|peer| peer.newly_pinned) {
+                    config.peer_keys.remove(&peer.peer_id);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
 
     send_ack(socket, &msg_id, frame)
         .await

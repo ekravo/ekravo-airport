@@ -721,12 +721,10 @@ async fn cleanup_mixed_backlog_moves_each_unacked_row_once() {
         .execute(&pool)
         .await
         .expect("age the rows");
-    sqlx::query(
-        "UPDATE messages SET acked_at = 2 WHERE CAST(substr(id, 7) AS INTEGER) % 2 = 1",
-    )
-    .execute(&pool)
-    .await
-    .expect("ack the odd rows");
+    sqlx::query("UPDATE messages SET acked_at = 2 WHERE CAST(substr(id, 7) AS INTEGER) % 2 = 1")
+        .execute(&pool)
+        .await
+        .expect("ack the odd rows");
 
     let counters = RetentionCounters::new();
     store::cleanup(&pool, 60, &counters).await.expect("cleanup");
@@ -756,7 +754,10 @@ async fn cleanup_mixed_backlog_moves_each_unacked_row_once() {
             .fetch_one(&pool)
             .await
             .expect("acked dead letters");
-    assert_eq!(acked_preserved, 0, "an acknowledged row is deleted, not preserved");
+    assert_eq!(
+        acked_preserved, 0,
+        "an acknowledged row is deleted, not preserved"
+    );
 
     // An idle sweep changes neither the table nor the counter.
     store::cleanup(&pool, 60, &counters).await.expect("cleanup");

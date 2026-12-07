@@ -283,7 +283,10 @@ mod tests {
                 .into(),
         );
         let encoded = serde_json::to_string(&config).expect("serialize");
-        assert!(encoded.contains("peer_keys"), "pins are persisted: {encoded}");
+        assert!(
+            encoded.contains("peer_keys"),
+            "pins are persisted: {encoded}"
+        );
         let decoded: DeviceConfig = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded.peer_keys, config.peer_keys);
 
@@ -303,7 +306,10 @@ mod tests {
 
         // An empty pin set is not written, so a config without pins stays clean.
         let encoded = serde_json::to_string(&sample()).expect("serialize");
-        assert!(!encoded.contains("peer_keys"), "no empty pin map: {encoded}");
+        assert!(
+            !encoded.contains("peer_keys"),
+            "no empty pin map: {encoded}"
+        );
     }
 
     /// A scratch directory that removes itself, so tests never touch the real
