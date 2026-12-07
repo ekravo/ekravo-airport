@@ -137,6 +137,9 @@ async fn decode(response: reqwest::Response) -> (u16, Value) {
     (status, value)
 }
 
+/// Register, then sign in. `register` answers the same generic `202 Accepted`
+/// for a new and for an already-registered address, so the session comes from
+/// `login`.
 async fn register(server: &TestServer, email: &str) -> (String, String) {
     let (status, body) = post(
         server,
@@ -145,13 +148,21 @@ async fn register(server: &TestServer, email: &str) -> (String, String) {
         None,
     )
     .await;
-    assert_eq!(status, 201, "registration failed: {body}");
+    assert_eq!(status, 202, "registration failed: {body}");
+    let (status, session) = post(
+        server,
+        "/api/v1/auth/login",
+        json!({ "email": email, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "sign-in after registration failed: {session}");
     (
-        body["accessToken"]
+        session["accessToken"]
             .as_str()
             .expect("access token")
             .to_string(),
-        body["user"]["id"].as_str().expect("user id").to_string(),
+        session["user"]["id"].as_str().expect("user id").to_string(),
     )
 }
 

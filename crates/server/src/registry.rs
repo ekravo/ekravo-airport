@@ -5,6 +5,7 @@ use airport_protocol::ConnectionKind;
 use dashmap::DashMap;
 use tokio::sync::{mpsc, Notify};
 
+use crate::owner::OwnerScope;
 use crate::util::now_secs;
 
 /// A live WebSocket connection.
@@ -12,6 +13,9 @@ pub struct ConnHandle {
     pub connection_id: String,
     pub kind: ConnectionKind,
     pub user_id: String,
+    /// The owner scope this connection authenticated with. Cross-owner delivery
+    /// and presence are decided against it.
+    pub owner: OwnerScope,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     /// Long-term X25519 public key advertised by this peer, used by the other
@@ -36,6 +40,7 @@ impl ConnHandle {
         connection_id: String,
         kind: ConnectionKind,
         user_id: String,
+        owner: OwnerScope,
         device_id: Option<String>,
         device_name: Option<String>,
         tx: mpsc::Sender<String>,
@@ -45,6 +50,7 @@ impl ConnHandle {
             connection_id,
             kind,
             user_id,
+            owner,
             device_id,
             device_name,
             public_key: Mutex::new(None),
@@ -228,6 +234,40 @@ impl Registry {
         delivered
     }
 
+    /// Fan out a presence frame to the clients of one account, but only to a
+    /// viewer whose owner scope contains the device's owner.
+    ///
+    /// Presence is account-scoped on purpose (it names a device the viewer
+    /// cannot otherwise see), and the owner check makes that explicit: a
+    /// connection that somehow held a different owner scope could not learn
+    /// that another owner's device went online. A `service` viewer with the
+    /// admin capability is allowed, exactly as it is for delivery.
+    pub fn broadcast_presence(
+        &self,
+        user_id: &str,
+        owner_subject: &str,
+        frame: &str,
+        except: Option<&str>,
+    ) -> usize {
+        let mut delivered = 0;
+        for entry in self.connections.iter() {
+            let handle = entry.value();
+            if handle.user_id != user_id || handle.kind != ConnectionKind::Client {
+                continue;
+            }
+            if !handle.owner.can_access(owner_subject) {
+                continue;
+            }
+            if except == Some(handle.connection_id.as_str()) {
+                continue;
+            }
+            if handle.tx.try_send(frame.to_string()).is_ok() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
     pub fn count_user_connections(&self, user_id: &str) -> usize {
         self.connections
             .iter()
@@ -282,6 +322,7 @@ mod tests {
                     ConnectionKind::Client
                 },
                 "usr_1".into(),
+                OwnerScope::new("owner_1", crate::owner::OwnerKind::User, false),
                 device.map(str::to_string),
                 None,
                 tx,
@@ -333,6 +374,31 @@ mod tests {
         drop(first);
         assert!(registry.try_reserve_user("usr_1", 1).is_some());
         assert!(registry.try_reserve_user("usr_2", 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn presence_never_reaches_a_viewer_outside_the_owner_scope() {
+        let registry = Registry::new();
+        let (inside, mut inside_rx) = handle("conn_in", None);
+        let (outside, mut outside_rx) = handle("conn_out", None);
+        let outside = Arc::new(ConnHandle::new(
+            "conn_out".into(),
+            ConnectionKind::Client,
+            "usr_1".into(),
+            OwnerScope::new("owner_2", crate::owner::OwnerKind::User, false),
+            None,
+            None,
+            outside.tx.clone(),
+        ));
+        registry.register(inside);
+        registry.register(outside);
+
+        assert_eq!(
+            registry.broadcast_presence("usr_1", "owner_1", "{}", None),
+            1
+        );
+        assert!(inside_rx.try_recv().is_ok());
+        assert!(outside_rx.try_recv().is_err());
     }
 
     #[tokio::test]

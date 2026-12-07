@@ -173,7 +173,9 @@ fn init_tracing(format: LogFormat) {
 }
 
 /// Expired pairing codes, tickets, refresh tokens, and old delivered messages
-/// have no further use. Running this hourly keeps the database bounded.
+/// have no further use. Running this hourly keeps the database bounded. Unacked
+/// mail past the retention cutoff is moved to `dead_letter` by the sweep itself
+/// and reported there with a `WARN`, so this task only has to keep ticking.
 fn spawn_cleanup(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
@@ -181,7 +183,7 @@ fn spawn_cleanup(state: Arc<AppState>) {
         interval.tick().await;
         loop {
             interval.tick().await;
-            match store::cleanup(&state.pool, state.config.retention_secs).await {
+            match store::cleanup(&state.pool, state.config.retention_secs, &state.retention).await {
                 Ok(()) => tracing::debug!("retention cleanup complete"),
                 Err(error) => tracing::warn!(error = %error, "retention cleanup failed"),
             }

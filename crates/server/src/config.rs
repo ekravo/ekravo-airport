@@ -76,6 +76,11 @@ pub struct Config {
     pub max_devices_per_user: i64,
     pub replay_batch: i64,
     pub require_e2ee: bool,
+    /// Operator-held secret that lets a `service` owner act across owner
+    /// boundaries. `None` disables cross-owner access entirely, which is the
+    /// safe default: today's shared-account behaviour then has to be opted
+    /// into. See [`crate::owner`].
+    pub service_admin_token: Option<String>,
     pub tls: Option<TlsConfig>,
     pub trust_proxy: bool,
 }
@@ -387,6 +392,7 @@ impl Config {
             max_devices_per_user: parse("AIRPORT_MAX_DEVICES_PER_USER", 25)?,
             replay_batch: parse("AIRPORT_REPLAY_BATCH", 100)?,
             require_e2ee: parse_bool("AIRPORT_REQUIRE_E2EE", false)?,
+            service_admin_token: var("AIRPORT_SERVICE_ADMIN_TOKEN")?,
             tls,
             trust_proxy: parse_bool("AIRPORT_TRUST_PROXY", false)?,
         };
@@ -548,6 +554,26 @@ impl Config {
             5,
             120,
         )?;
+        if let Some(token) = &self.service_admin_token {
+            // A short capability is brute-forceable, and it is the only thing
+            // standing between a service account and every owner on the
+            // instance. Reject it at startup rather than run weak.
+            if token.chars().count() < crate::owner::MIN_ADMIN_CAPABILITY_LEN {
+                return Err(ConfigError::invalid(
+                    "AIRPORT_SERVICE_ADMIN_TOKEN",
+                    format!(
+                        "must be at least {} characters; generate one with `openssl rand -base64 48`",
+                        crate::owner::MIN_ADMIN_CAPABILITY_LEN
+                    ),
+                ));
+            }
+            if token.chars().any(char::is_control) {
+                return Err(ConfigError::invalid(
+                    "AIRPORT_SERVICE_ADMIN_TOKEN",
+                    "must not contain control characters",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -583,6 +609,7 @@ impl Config {
             max_devices_per_user: 25,
             replay_batch: 100,
             require_e2ee: false,
+            service_admin_token: None,
             tls: None,
             trust_proxy: false,
         };

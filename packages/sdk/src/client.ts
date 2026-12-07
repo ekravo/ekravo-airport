@@ -1,8 +1,10 @@
 import {
   bytesToText,
   exportSecret,
+  fingerprintsMatch,
   fromBase64,
   generateIdentity,
+  publicKeyFingerprint,
   open,
   seal,
   toBase64,
@@ -48,6 +50,13 @@ export interface AirportClientOptions {
   requestTimeoutMs?: number;
   /** How long to wait for the WebSocket handshake and first `welcome`. */
   connectTimeoutMs?: number;
+  /**
+   * Pinned peer keys, `{peerId: fingerprint}`. Load them from your own storage
+   * so a pin survives a reload; see `pinPeerKey` and `verifyPeerKey`.
+   */
+  peerKeyPins?: Record<string, string>;
+  /** Called whenever a peer key is pinned, so it can be persisted. */
+  onPeerKeyPin?: (peerId: string, fingerprint: string) => void;
   /** Called whenever tokens are issued, rotated, or cleared, for persistence. */
   onTokens?: (tokens: {
     accessToken?: string;
@@ -157,6 +166,12 @@ export interface SendOptions {
   data?: unknown;
   /** Recipient's long-term X25519 public key; enables end-to-end encryption. */
   encryptWith?: string;
+  /**
+   * Stable id the recipient's key is pinned under. Derived from `to.id` for a
+   * device target; required for any other target that is encrypted, because a
+   * key that is not checked against a pin is a key the relay chose.
+   */
+  peerId?: string;
   replyTo?: string;
   msgId?: string;
   ttlMs?: number;
@@ -268,8 +283,19 @@ export class AirportConnection {
     let enc: EncryptionHeader | undefined;
 
     if (options.encryptWith) {
+      // Never seal to a key that has not been checked against the pin: the
+      // relay hands out `publicKey` values, so an unchecked key is its choice.
+      const peerId =
+        options.peerId ?? (options.to.kind === "device" ? options.to.id : undefined);
+      if (!peerId) {
+        throw new AirportSocketError(
+          "unpinned_peer_key",
+          "refusing to encrypt to a key that cannot be checked against a pin; pass peerId",
+        );
+      }
+      const recipient = this.client.verifyPeerKey(peerId, options.encryptWith);
       const sealed = seal(
-        options.encryptWith,
+        recipient,
         plaintextBytes(options.data),
         msgId,
         options.event,
@@ -338,11 +364,20 @@ export class AirportConnection {
         "the peer did not advertise a public key; pass { encrypt: false } to send plaintext",
       );
     }
+    // A connection has no device id, so its connection id is the pin key: that
+    // still catches a key swapped mid-session.
+    const peerId = from.deviceId ?? from.connectionId;
+    if (options.encrypt !== false && from.publicKey) {
+      // Verified here as well as in `send` so a changed key fails before any
+      // frame is built, with the peer id in the message.
+      this.client.verifyPeerKey(peerId, from.publicKey);
+    }
     return this.send({
       to: { kind: "connection", id: from.connectionId },
       event: options.event ?? defaultEvent,
       data,
       replyTo: message.msgId,
+      peerId,
       encryptWith: options.encrypt === false ? undefined : from.publicKey,
       ttlMs: options.ttlMs,
     });
@@ -568,7 +603,7 @@ export class AirportConnection {
       this.emit(
         "error",
         new AirportSocketError(
-          "decrypt_failed",
+          error instanceof AirportSocketError ? error.code : "decrypt_failed",
           error instanceof Error ? error.message : "the message could not be decrypted",
           frame.msgId,
         ),
@@ -602,6 +637,33 @@ export class AirportConnection {
   }
 
   private decode(frame: IncomingMessage): DecodedMessage {
+    // The relay supplies `from`, so the sender key is checked against the pin
+    // before it is used for anything. `verifyPeerKey` pins on first use (TOFU)
+    // and refuses a changed key.
+    const from = frame.from;
+    if (from.publicKey) {
+      const peerId = from.deviceId ?? from.connectionId;
+      if (from.fingerprint) {
+        const computed = publicKeyFingerprint(from.publicKey);
+        if (!fingerprintsMatch(from.fingerprint, computed)) {
+          throw new AirportSocketError(
+            "peer_fingerprint_mismatch",
+            `the relay announced fingerprint ${from.fingerprint} for a key whose fingerprint is ${computed}`,
+          );
+        }
+      }
+      this.client.verifyPeerKey(peerId, from.publicKey);
+    }
+    if (frame.recipientFingerprint) {
+      const own = publicKeyFingerprint(this.client.publicKey);
+      if (!fingerprintsMatch(frame.recipientFingerprint, own)) {
+        throw new AirportSocketError(
+          "recipient_key_mismatch",
+          `the message was sealed to ${frame.recipientFingerprint}, but this client's key is ${own}`,
+        );
+      }
+    }
+
     let data: unknown;
     if (frame.enc) {
       const bytes = open(
@@ -780,6 +842,9 @@ export class AirportClient {
 
   private readonly fetchImpl: FetchLike;
   private refreshPromise?: Promise<void>;
+  /** `{peerId: fingerprint}`. Never replaced except by `pinPeerKey`. */
+  private readonly pins = new Map<string, string>();
+  private readonly onPeerKeyPin?: AirportClientOptions["onPeerKeyPin"];
   private readonly onTokens?: AirportClientOptions["onTokens"];
   private accessToken?: string;
   private refreshToken?: string;
@@ -804,6 +869,10 @@ export class AirportClient {
     this.accessToken = options.accessToken;
     this.refreshToken = options.refreshToken;
     this.onTokens = options.onTokens;
+    this.onPeerKeyPin = options.onPeerKeyPin;
+    for (const [peerId, fingerprint] of Object.entries(options.peerKeyPins ?? {})) {
+      this.pins.set(peerId, fingerprint);
+    }
 
     const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
     if (!fetchImpl) {
@@ -829,17 +898,76 @@ export class AirportClient {
     return exportSecret(this.identity);
   }
 
+  /** Pinned peer key fingerprints, for persisting them yourself. */
+  get peerKeyPins(): Record<string, string> {
+    return Object.fromEntries(this.pins);
+  }
+
+  /**
+   * Pin a peer's key, replacing any existing pin, and return its fingerprint.
+   *
+   * This is the re-pairing path: the application has to call it deliberately
+   * after the user confirms the new fingerprint out of band. Everything else
+   * goes through `verifyPeerKey`, which refuses a changed key.
+   */
+  pinPeerKey(peerId: string, publicKey: string): string {
+    const fingerprint = publicKeyFingerprint(publicKey);
+    const previous = this.pins.get(peerId);
+    this.pins.set(peerId, fingerprint);
+    if (previous !== fingerprint) this.onPeerKeyPin?.(peerId, fingerprint);
+    return fingerprint;
+  }
+
+  /**
+   * Check a peer's key against its pin, pinning it on first use (TOFU), and
+   * return the key so callers can use the checked value.
+   *
+   * Throws `peer_key_changed` when the key differs from the pin. That is the
+   * only protection E2EE has against a relay that substitutes a key.
+   */
+  verifyPeerKey(peerId: string, publicKey: string): string {
+    const fingerprint = publicKeyFingerprint(publicKey);
+    const pinned = this.pins.get(peerId);
+    if (pinned === undefined) {
+      this.pinPeerKey(peerId, publicKey);
+      return publicKey;
+    }
+    if (!fingerprintsMatch(pinned, fingerprint)) {
+      throw new AirportSocketError(
+        "peer_key_changed",
+        `the public key of ${peerId} changed (pinned ${pinned}, presented ${fingerprint}); re-pair to accept a new key`,
+      );
+    }
+    return publicKey;
+  }
+
+  /** The fingerprint pinned for a peer, if any. */
+  pinnedPeerKey(peerId: string): string | undefined {
+    return this.pins.get(peerId);
+  }
+
   setTokens(accessToken: string, refreshToken?: string): void {
     this.accessToken = accessToken;
     this.refreshToken = refreshToken;
   }
 
+  /**
+   * Create the account, then sign in.
+   *
+   * `POST /api/v1/auth/register` answers `202 Accepted` for a new address and
+   * for an address that is already taken alike, and issues no session. The
+   * endpoint means "create the account if it is missing", not "report whether
+   * it exists", so a duplicate registration is not an error: the stored
+   * password is left alone and the caller signs in afterwards, which is the
+   * only place credentials are checked. A wrong password therefore surfaces as
+   * the login's 401, not as a registration failure.
+   */
   async register(
     email: string,
     password: string,
     displayName?: string,
   ): Promise<AuthResult> {
-    const result = await this.request<AuthResult>(
+    await this.request<{ status?: string; message?: string }>(
       "/api/v1/auth/register",
       {
         method: "POST",
@@ -847,8 +975,7 @@ export class AirportClient {
       },
       false,
     );
-    this.applyAuth(result);
-    return result;
+    return this.login(email, password);
   }
 
   async login(email: string, password: string): Promise<AuthResult> {

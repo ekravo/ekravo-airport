@@ -11,7 +11,7 @@ use airport_server::config::Config;
 use airport_server::db;
 use airport_server::routes;
 use airport_server::state::AppState;
-use airport_server::store::{self, GrantRow, MAX_LIVE_REFRESH_TOKENS};
+use airport_server::store::{self, GrantRow, NewMessage, MAX_LIVE_REFRESH_TOKENS};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -25,7 +25,12 @@ struct TestServer {
     state: Arc<AppState>,
 }
 
-async fn spawn_with(config: Config) -> TestServer {
+async fn spawn_with(mut config: Config) -> TestServer {
+    // The harness runs with an operator capability. Registration helpers that
+    // assign an owner identity present it, mirroring a deployment where the
+    // Website account is provisioned by the operator rather than by an
+    // unauthenticated caller.
+    config.service_admin_token = Some(ADMIN_TOKEN.to_string());
     let pool = db::connect(&config.database_url, 1)
         .await
         .expect("database");
@@ -111,22 +116,65 @@ async fn decode(response: reqwest::Response) -> (u16, Value) {
     (status, value)
 }
 
-async fn register(server: &TestServer, email: &str) -> (String, String) {
-    let (status, body) = post(
+/// Sign in after a registration and return the session credentials.
+async fn sign_in(server: &TestServer, email: &str) -> (String, String) {
+    let (status, session) = post(
         server,
-        "/api/v1/auth/register",
-        json!({ "email": email, "password": PASSWORD, "displayName": "Test User" }),
+        "/api/v1/auth/login",
+        json!({ "email": email, "password": PASSWORD }),
         None,
     )
     .await;
-    assert_eq!(status, 201, "registration failed: {body}");
+    assert_eq!(status, 200, "sign-in after registration failed: {session}");
     (
-        body["accessToken"]
+        session["accessToken"]
             .as_str()
             .expect("access token")
             .to_string(),
-        body["user"]["id"].as_str().expect("user id").to_string(),
+        session["user"]["id"].as_str().expect("user id").to_string(),
     )
+}
+
+/// Register, then sign in. `register` deliberately answers the same generic
+/// `202 Accepted` whether or not the address was free, so the session has to
+/// come from `login`.
+///
+/// This helper registers as the operator into the shared `legacy-service`
+/// scope, which keeps the pre-A-04 deployment model under test: one Website
+/// service account owns every device. Tests that need a real owner boundary use
+/// [`register_owned`], and tests that need a plain self-registration use
+/// [`register_self`].
+async fn register(server: &TestServer, email: &str) -> (String, String) {
+    let (status, body) = post_with_headers(
+        server,
+        "/api/v1/auth/register",
+        json!({
+            "email": email,
+            "password": PASSWORD,
+            "displayName": "Test User",
+            "ownerSubject": "legacy-service",
+            "ownerKind": "service",
+        }),
+        &[("x-airport-admin-capability", ADMIN_TOKEN)],
+    )
+    .await;
+    assert_eq!(status, 202, "registration failed: {body}");
+    assert_eq!(body["status"], "accepted", "generic body: {body}");
+    sign_in(server, email).await
+}
+
+/// Plain self-registration: no operator capability and no owner claim, so the
+/// account is bound to its own user id and gets its own owner scope.
+async fn register_self(server: &TestServer, email: &str) -> (String, String) {
+    let (status, body) = post(
+        server,
+        "/api/v1/auth/register",
+        json!({ "email": email, "password": PASSWORD, "displayName": "Self" }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 202, "registration failed: {body}");
+    sign_in(server, email).await
 }
 
 async fn pair_device(server: &TestServer, token: &str, name: &str) -> (String, String) {
@@ -286,14 +334,20 @@ async fn auth_requires_credentials_and_refresh_tokens_rotate() {
     .await;
     assert_eq!(status, 401);
 
-    let (status, _) = post(
+    // A duplicate registration is indistinguishable from a fresh one.
+    let (status, body) = post(
         &server,
         "/api/v1/auth/register",
         json!({ "email": "alice@example.com", "password": PASSWORD }),
         None,
     )
     .await;
-    assert_eq!(status, 409);
+    assert_eq!(status, 202);
+    assert_eq!(body["status"], "accepted");
+    assert!(
+        body.get("accessToken").is_none(),
+        "register must not hand out a session: {body}"
+    );
 
     let (status, login) = post(
         &server,
@@ -696,6 +750,15 @@ async fn grants_bound_cross_account_access() {
     .await;
     assert_eq!(status, 201, "{grant}");
     let grant_id = grant["id"].as_str().expect("grant id");
+    assert!(grant["expiresAt"].is_null(), "{grant}");
+    assert!(grant["workload"].is_null(), "{grant}");
+    assert!(grant["audience"].is_null(), "{grant}");
+
+    let (status, listed) = get(&server, "/api/v1/grants", Some(&owner)).await;
+    assert_eq!(status, 200);
+    assert!(listed["owned"][0]["expiresAt"].is_null(), "{listed}");
+    assert!(listed["owned"][0]["workload"].is_null(), "{listed}");
+    assert!(listed["owned"][0]["audience"].is_null(), "{listed}");
 
     send_frame(
         &mut guest_socket,
@@ -1087,6 +1150,89 @@ async fn encrypted_payloads_pass_through_untouched() {
     assert_eq!(delivered["enc"]["epk"], epk);
     assert_eq!(delivered["enc"]["nonce"], nonce);
     assert_eq!(delivered["contentType"], "binary");
+}
+
+#[tokio::test]
+async fn envelopes_carry_both_key_fingerprints() {
+    use airport_server::crypto::public_key_fingerprint;
+
+    let server = spawn().await;
+    let (access, _) = register(&server, "fingerprint@example.com").await;
+    let device_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Fingerprinted", Some(&device_key)).await;
+
+    // The device DTO publishes the fingerprint so a user can compare it with the
+    // one the device prints locally.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200, "device list failed: {body}");
+    assert_eq!(body["devices"][0]["publicKey"], device_key);
+    assert_eq!(
+        body["devices"][0]["publicKeyFingerprint"],
+        public_key_fingerprint(&device_key)
+    );
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    let client_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    send_frame(
+        &mut client,
+        json!({ "v": 1, "type": "hello", "publicKey": client_key }),
+    )
+    .await;
+
+    send_frame(
+        &mut client,
+        message(&device_id, "m-fp", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+
+    let delivered = read_type(&mut device, "msg").await;
+    assert_eq!(delivered["from"]["publicKey"], client_key);
+    assert_eq!(
+        delivered["from"]["fingerprint"],
+        public_key_fingerprint(&client_key),
+        "the sender fingerprint must describe the sender key"
+    );
+    assert_eq!(
+        delivered["recipientFingerprint"],
+        public_key_fingerprint(&device_key),
+        "the recipient fingerprint must describe the device's own key"
+    );
+
+    // A reply back to the live connection carries the device's fingerprint and
+    // the client key's fingerprint as the recipient.
+    let connection_id = delivered["from"]["connectionId"]
+        .as_str()
+        .expect("connection id")
+        .to_string();
+    send_frame(
+        &mut device,
+        json!({
+            "v": 1,
+            "type": "msg",
+            "msgId": "m-fp-reply",
+            "to": { "kind": "connection", "id": connection_id },
+            "event": "chat.reply",
+            "payload": r#"{"text":"hello"}"#,
+        }),
+    )
+    .await;
+
+    let reply = read_type(&mut client, "msg").await;
+    assert_eq!(
+        reply["from"]["fingerprint"],
+        public_key_fingerprint(&device_key)
+    );
+    assert_eq!(
+        reply["recipientFingerprint"],
+        public_key_fingerprint(&client_key)
+    );
 }
 
 #[tokio::test]
@@ -1698,7 +1844,9 @@ async fn a_replaced_device_socket_does_not_mark_the_device_offline() {
 }
 
 /// Register and keep both halves of the session. Most tests only need the
-/// access token; the session tests need the refresh token too.
+/// access token; the session tests need the refresh token too. The session
+/// comes from `login` because `register` answers generically for both a new and
+/// an already-registered address.
 async fn register_session(server: &TestServer, email: &str) -> (String, String) {
     let (status, body) = post(
         server,
@@ -1707,7 +1855,15 @@ async fn register_session(server: &TestServer, email: &str) -> (String, String) 
         None,
     )
     .await;
-    assert_eq!(status, 201, "registration failed: {body}");
+    assert_eq!(status, 202, "registration failed: {body}");
+    let (status, body) = post(
+        server,
+        "/api/v1/auth/login",
+        json!({ "email": email, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "sign-in after registration failed: {body}");
     (
         body["accessToken"]
             .as_str()
@@ -2115,10 +2271,14 @@ async fn a_grant_cannot_be_created_on_a_revoked_device() {
             device_id: device_id.clone(),
             owner_user_id: owner_id,
             grantee_user_id: guest_id,
+            owner_subject: "legacy-service".into(),
             label: None,
             allowed_events: "[\"*\"]".into(),
             created_at: 1,
             revoked_at: None,
+            expires_at: None,
+            workload: None,
+            audience: None,
         },
     )
     .await
@@ -2379,4 +2539,1366 @@ async fn shutdown_sends_a_close_frame_and_clears_presence() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// --- Metrics (`/metrics`) ---------------------------------------------------
+
+/// Fetch a route as raw text, keeping the content type: Prometheus clients pick
+/// the exposition format from it, not from the path.
+async fn get_text(server: &TestServer, path: &str) -> (u16, String, String) {
+    let response = reqwest::Client::new()
+        .get(format!("{}{path}", server.http))
+        .send()
+        .await
+        .expect("request");
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = response.text().await.expect("body");
+    (status, body, content_type)
+}
+
+/// The value of one sample, by exact series name (labels included).
+fn metric_value(text: &str, series: &str) -> f64 {
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(' ') {
+            if name == series {
+                return value
+                    .parse()
+                    .unwrap_or_else(|_| panic!("unparseable sample: {line}"));
+            }
+        }
+    }
+    panic!("series {series} is missing from:\n{text}");
+}
+
+/// A scraper rejects the whole payload on one bad line, so assert the shape of
+/// every line rather than only the series this test cares about.
+fn assert_valid_prometheus(text: &str) {
+    for line in text.lines() {
+        assert!(!line.trim().is_empty(), "blank line in exposition");
+        if line.starts_with('#') {
+            assert!(
+                line.starts_with("# HELP ") || line.starts_with("# TYPE "),
+                "unexpected comment line: {line}"
+            );
+            continue;
+        }
+        let (series, value) = line
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("sample without a value: {line}"));
+        assert!(series.starts_with("airport_"), "unprefixed series: {line}");
+        assert!(!line.contains("NaN"), "NaN in exposition: {line}");
+        let parsed: f64 = value
+            .parse()
+            .unwrap_or_else(|_| panic!("unparseable value: {line}"));
+        assert!(parsed.is_finite(), "non-finite value: {line}");
+    }
+}
+
+/// `/metrics` is unauthenticated (no operator credential exists to gate it) and
+/// must expose every series the operations dashboard reads.
+#[tokio::test]
+async fn metrics_endpoint_is_public_and_exposes_every_series() {
+    let server = spawn().await;
+
+    let (status, body, content_type) = get_text(&server, "/metrics").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        content_type.starts_with("text/plain"),
+        "Prometheus scrapers require the text exposition content type, got {content_type}"
+    );
+
+    for name in [
+        "airport_connections_active",
+        "airport_connections_opened_total",
+        "airport_connections_closed_total",
+        "airport_queue_depth",
+        "airport_ack_latency_seconds",
+        "airport_acks_applied_total",
+        "airport_hello_rejected_total",
+        "airport_dead_letters_total",
+    ] {
+        assert!(
+            body.contains(&format!("# TYPE {name} ")),
+            "missing {name} in:\n{body}"
+        );
+    }
+    assert!(body.contains("airport_ack_latency_seconds_bucket{le=\"+Inf\"}"));
+    assert!(body.contains("airport_ack_latency_seconds_count"));
+
+    // Nothing has happened yet, so every counter is zero and nothing is queued.
+    assert_eq!(metric_value(&body, "airport_connections_active"), 0.0);
+    assert_eq!(metric_value(&body, "airport_queue_depth"), 0.0);
+    assert_eq!(metric_value(&body, "airport_dead_letters_total"), 0.0);
+    assert_eq!(metric_value(&body, "airport_hello_rejected_total"), 0.0);
+
+    assert_valid_prometheus(&body);
+}
+
+/// A refused `hello` is an authentication event: it must be counted, and the
+/// connection gauge must follow the socket down.
+#[tokio::test]
+async fn a_rejected_hello_and_its_connection_are_counted() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "metrics-hello@example.com").await;
+    let registered = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let (_, credential) =
+        pair_device_with_key(&server, &access, "Metrics", Some(&registered)).await;
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let (_, body, _) = get_text(&server, "/metrics").await;
+    assert_eq!(
+        metric_value(&body, "airport_connections_active"),
+        1.0,
+        "a live socket must show up in the gauge"
+    );
+    assert_eq!(metric_value(&body, "airport_connections_opened_total"), 1.0);
+
+    let replacement = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "hello", "publicKey": replacement }),
+    )
+    .await;
+    assert_eq!(read_type(&mut device, "error").await["code"], "forbidden");
+
+    // The rejected socket is closed, so wait for the guard to run before
+    // asserting the gauge and the close counter.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body, _) = get_text(&server, "/metrics").await;
+        if metric_value(&body, "airport_connections_active") == 0.0 {
+            assert_eq!(metric_value(&body, "airport_hello_rejected_total"), 1.0);
+            assert_eq!(metric_value(&body, "airport_connections_closed_total"), 1.0);
+            assert_valid_prometheus(&body);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rejected socket must unregister"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Queue depth is unacknowledged mail; the ack histogram records how long the
+/// row waited. Both must move on a real delivery, not only in a unit test.
+#[tokio::test]
+async fn acknowledgements_move_the_queue_depth_and_the_latency_histogram() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "metrics-ack@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Ack").await;
+
+    // The device is offline, so the message waits in the mailbox.
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&device_id, "m-metrics", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    let receipt = read_type(&mut client, "ack").await;
+    assert_eq!(receipt["status"], "queued", "{receipt}");
+
+    let (_, body, _) = get_text(&server, "/metrics").await;
+    assert_eq!(
+        metric_value(&body, "airport_queue_depth"),
+        1.0,
+        "one unacknowledged row is queued:\n{body}"
+    );
+    assert_eq!(metric_value(&body, "airport_acks_applied_total"), 0.0);
+
+    // The device connects, receives the replay, and acknowledges it.
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+    let delivered = read_type(&mut device, "msg").await;
+    assert_eq!(delivered["msgId"], "m-metrics");
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "ack", "msgId": "m-metrics", "seq": delivered["seq"] }),
+    )
+    .await;
+
+    // The ack is a database write, so poll instead of asserting once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body, _) = get_text(&server, "/metrics").await;
+        if metric_value(&body, "airport_acks_applied_total") == 1.0 {
+            assert_eq!(metric_value(&body, "airport_queue_depth"), 0.0);
+            assert_eq!(
+                metric_value(&body, "airport_ack_latency_seconds_count"),
+                1.0
+            );
+            // Stored and acknowledged within a second, so the observation is in
+            // the smallest buckets and the sum is below one second.
+            assert_eq!(
+                metric_value(&body, "airport_ack_latency_seconds_bucket{le=\"1\"}"),
+                1.0,
+                "{body}"
+            );
+            let sum = metric_value(&body, "airport_ack_latency_seconds_sum");
+            assert!(
+                (0.0..1.0).contains(&sum),
+                "the observed latency must be a fraction of a second, got {sum}"
+            );
+            assert_valid_prometheus(&body);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ack was not reflected in /metrics"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// --- Device key rotation (A5) -----------------------------------------------
+
+fn x25519_key(byte: u8) -> String {
+    base64::engine::general_purpose::STANDARD.encode([byte; 32])
+}
+
+fn key_fingerprint(key: &str) -> String {
+    airport_server::crypto::public_key_fingerprint(key)
+}
+
+async fn rotate_key(
+    server: &TestServer,
+    device_id: &str,
+    public_key: &str,
+    expected_fingerprint: Option<&str>,
+    token: Option<&str>,
+) -> (u16, Value) {
+    let mut body = json!({ "publicKey": public_key });
+    if let Some(fingerprint) = expected_fingerprint {
+        body["expectedFingerprint"] = json!(fingerprint);
+    }
+    post(
+        server,
+        &format!("/api/v1/devices/{device_id}/rotate-key"),
+        body,
+        token,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rotating_a_device_key_updates_the_same_device_in_place() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "rotate-key@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, _) = pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "key rotation failed: {body}");
+    assert_eq!(
+        body["device"]["id"], device_id,
+        "the deviceId must not change"
+    );
+    assert_eq!(body["device"]["publicKey"], new_key);
+    assert_eq!(
+        body["device"]["publicKeyFingerprint"],
+        key_fingerprint(&new_key)
+    );
+    assert!(
+        body["auditEventId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("aud_")),
+        "the response must name the audit row: {body}"
+    );
+
+    // The listing resolves the same row with the new fingerprint, not a second
+    // device that would have orphaned every grant.
+    let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200, "device list failed: {list}");
+    let devices = list["devices"].as_array().expect("devices");
+    assert_eq!(
+        devices.len(),
+        1,
+        "rotation must not mint a new device: {list}"
+    );
+    assert_eq!(devices[0]["id"], device_id);
+    assert_eq!(
+        devices[0]["publicKeyFingerprint"],
+        key_fingerprint(&new_key)
+    );
+}
+
+#[tokio::test]
+async fn key_rotation_keeps_grants_and_queued_mail() {
+    let server = spawn().await;
+    let (owner, owner_id) = register(&server, "key-owner@example.com").await;
+    let (_guest, _) = register(&server, "key-guest@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, _) = pair_device_with_key(&server, &owner, "Workstation", Some(&old_key)).await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "key-guest@example.com",
+            "label": "chat only",
+            "allowedEvents": ["chat.*"]
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "grant failed: {grant}");
+    let grant_id = grant["id"].as_str().expect("grant id").to_string();
+
+    let queued = store::insert_message(
+        &server.state.pool,
+        NewMessage {
+            id: "msg_key_rotation",
+            target_device_id: &device_id,
+            sender_key: "test",
+            sender_user_id: &owner_id,
+            sender_device_id: None,
+            sender_connection_id: None,
+            sender_public_key: None,
+            msg_id: "key-rotation-queued",
+            event: "chat.send",
+            content_type: "text",
+            payload: r#"{"text":"queued"}"#,
+            enc: None,
+            reply_to: None,
+            expires_at: None,
+            queue_limit: 10,
+        },
+    )
+    .await
+    .expect("queued message");
+    assert!(matches!(queued, store::InsertOutcome::Inserted(_)));
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 200, "key rotation failed: {body}");
+
+    // The grant still points at the same device id.
+    let (status, grants) = get(&server, "/api/v1/grants", Some(&owner)).await;
+    assert_eq!(status, 200, "grant list failed: {grants}");
+    let grants = grants["owned"].as_array().expect("owned grants");
+    assert_eq!(
+        grants.len(),
+        1,
+        "the grant must survive rotation: {grants:?}"
+    );
+    assert_eq!(grants[0]["id"], grant_id);
+    assert_eq!(grants[0]["deviceId"], device_id);
+
+    // The queued row still belongs to the device and is still deliverable.
+    let pending = store::pending_messages(&server.state.pool, &device_id, 10)
+        .await
+        .expect("pending messages");
+    assert_eq!(pending.len(), 1, "queued mail must survive rotation");
+    assert_eq!(pending[0].msg_id, "key-rotation-queued");
+    assert_eq!(pending[0].target_device_id, device_id);
+}
+
+#[tokio::test]
+async fn a_stale_key_fingerprint_is_rejected() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "stale-key@example.com").await;
+    let old_key = x25519_key(7);
+    let first_key = x25519_key(9);
+    let second_key = x25519_key(11);
+    let (device_id, _) = pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+    let old_fingerprint = key_fingerprint(&old_key);
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &first_key,
+        Some(&old_fingerprint),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "first rotation failed: {body}");
+
+    // A second caller that read the old fingerprint before the first rotation
+    // must not clobber the winner.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &second_key,
+        Some(&old_fingerprint),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 409, "a stale fingerprint must conflict: {body}");
+    assert_eq!(body["error"]["code"], "conflict");
+
+    let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["devices"][0]["publicKey"], first_key,
+        "the losing rotation must not overwrite the winner"
+    );
+
+    // Retrying from a fresh read succeeds.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &second_key,
+        Some(&key_fingerprint(&first_key)),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "retry after re-read failed: {body}");
+    assert_eq!(body["device"]["publicKey"], second_key);
+}
+
+#[tokio::test]
+async fn a_stale_device_credential_cannot_rotate_the_key() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "stale-credential@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    // The existing credential rotation replaces the credential and leaves the
+    // key alone, so the old credential is stale from that moment on.
+    let (status, rotated) = post(
+        &server,
+        &format!("/api/v1/devices/{device_id}/rotate"),
+        json!({}),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 200, "credential rotation failed: {rotated}");
+    let new_credential = rotated["credential"].as_str().expect("new credential");
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&credential),
+    )
+    .await;
+    assert_eq!(status, 401, "a stale credential must be rejected: {body}");
+
+    // The current credential can rotate the device's own key.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(new_credential),
+    )
+    .await;
+    assert_eq!(status, 200, "the current credential must rotate: {body}");
+    assert_eq!(body["device"]["publicKey"], new_key);
+}
+
+#[tokio::test]
+async fn a_device_credential_cannot_rotate_another_devices_key() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "other-device@example.com").await;
+    let first_key = x25519_key(7);
+    let second_key = x25519_key(9);
+    let (_first, first_credential) =
+        pair_device_with_key(&server, &access, "First", Some(&first_key)).await;
+    let (second_id, _) = pair_device_with_key(&server, &access, "Second", Some(&first_key)).await;
+
+    let (status, body) = rotate_key(
+        &server,
+        &second_id,
+        &second_key,
+        Some(&key_fingerprint(&first_key)),
+        Some(&first_credential),
+    )
+    .await;
+    assert_eq!(status, 403, "cross-device rotation must be refused: {body}");
+    assert_eq!(body["error"]["code"], "forbidden");
+}
+
+#[tokio::test]
+async fn key_rotation_records_an_audit_event() {
+    let server = spawn().await;
+    let (access, user_id) = register(&server, "audit-key@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    // Rotate with the device credential so the audit row records the actor.
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&credential),
+    )
+    .await;
+    assert_eq!(status, 200, "key rotation failed: {body}");
+    let audit_event_id = body["auditEventId"].as_str().expect("audit event id");
+
+    let events = store::audit_events_for_device(&server.state.pool, &device_id)
+        .await
+        .expect("audit events");
+    assert_eq!(events.len(), 1, "one rotation must write one audit row");
+    let event = &events[0];
+    assert_eq!(event.id, audit_event_id);
+    assert_eq!(event.event, "device.key_rotated");
+    assert_eq!(event.user_id, user_id, "who");
+    assert_eq!(event.device_id.as_deref(), Some(device_id.as_str()));
+    assert_eq!(event.actor_device_id.as_deref(), Some(device_id.as_str()));
+    assert_eq!(
+        event.old_fingerprint.as_deref(),
+        Some(key_fingerprint(&old_key).as_str())
+    );
+    assert_eq!(
+        event.new_fingerprint.as_deref(),
+        Some(key_fingerprint(&new_key).as_str())
+    );
+    assert!(event.created_at > 0, "when");
+}
+
+#[tokio::test]
+async fn key_rotation_requires_authentication_and_a_valid_key() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "auth-key@example.com").await;
+    let old_key = x25519_key(7);
+    let new_key = x25519_key(9);
+    let (device_id, _) = pair_device_with_key(&server, &access, "Laptop", Some(&old_key)).await;
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "unauthenticated rotation must fail: {body}");
+
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        "not-a-key",
+        Some(&key_fingerprint(&old_key)),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(status, 400, "an invalid key must be refused: {body}");
+
+    // A different account cannot rotate this device's key.
+    let (other, _) = register(&server, "not-owner@example.com").await;
+    let (status, body) = rotate_key(
+        &server,
+        &device_id,
+        &new_key,
+        Some(&key_fingerprint(&old_key)),
+        Some(&other),
+    )
+    .await;
+    assert_eq!(
+        status, 404,
+        "another account must not see the device: {body}"
+    );
+
+    let (status, list) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["devices"][0]["publicKey"], old_key,
+        "no failed call may write"
+    );
+}
+
+// --- Grant expiry and workload binding (A-14) -------------------------------
+
+/// An RFC 3339 deadline `secs` in the future, matching what the API accepts.
+fn in_seconds(secs: i64) -> String {
+    airport_server::util::iso(airport_server::util::now_secs() + secs)
+}
+
+#[tokio::test]
+async fn an_expired_grant_reports_grant_expired() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "expiry-owner@example.com").await;
+    let (guest, _) = register(&server, "expiry-guest@example.com").await;
+    let (device_id, _) = pair_device(&server, &owner, "Expiring").await;
+
+    let deadline = in_seconds(2);
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "expiry-guest@example.com",
+            "allowedEvents": ["*"],
+            "expiresAt": deadline,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(grant["expiresAt"], deadline);
+    assert!(grant["workload"].is_null());
+    assert!(grant["audience"].is_null());
+
+    let guest_ticket = ticket(&server, &guest, "client").await;
+    let mut guest_socket = connect(&server, &guest_ticket).await;
+    read_type(&mut guest_socket, "welcome").await;
+
+    send_frame(
+        &mut guest_socket,
+        message(&device_id, "before-expiry", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut guest_socket, "ack").await["status"],
+        "queued",
+        "the grant is still valid before its deadline"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    send_frame(
+        &mut guest_socket,
+        message(&device_id, "after-expiry", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    let error = read_type(&mut guest_socket, "error").await;
+    assert_eq!(error["code"], "grant_expired", "{error}");
+    assert_eq!(error["msgId"], "after-expiry");
+}
+
+#[tokio::test]
+async fn a_grant_bound_to_an_audience_rejects_another_workload() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "audience-owner@example.com").await;
+    let (guest, _) = register(&server, "audience-guest@example.com").await;
+    let (shared_device, _) = pair_device(&server, &owner, "Shared").await;
+    let (bound_device, bound_credential) = pair_device(&server, &guest, "Bound").await;
+    let (_other_device, other_credential) = pair_device(&server, &guest, "Other").await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": shared_device,
+            "granteeEmail": "audience-guest@example.com",
+            "allowedEvents": ["*"],
+            "audience": bound_device,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(grant["audience"], bound_device);
+
+    // The bound device is the workload the grant names, so it may use it.
+    let bound_ticket = ticket(&server, &bound_credential, "device").await;
+    let mut bound = connect(&server, &bound_ticket).await;
+    read_type(&mut bound, "welcome").await;
+    send_frame(
+        &mut bound,
+        message(&shared_device, "bound-ok", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(read_type(&mut bound, "ack").await["status"], "queued");
+
+    // Another device of the same grantee is a different workload.
+    let other_ticket = ticket(&server, &other_credential, "device").await;
+    let mut other = connect(&server, &other_ticket).await;
+    read_type(&mut other, "welcome").await;
+    send_frame(
+        &mut other,
+        message(
+            &shared_device,
+            "other-denied",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
+    )
+    .await;
+    let error = read_type(&mut other, "error").await;
+    assert_eq!(error["code"], "grant_audience_mismatch", "{error}");
+
+    // A browser session is `user:<id>`, which is not the bound device either.
+    let client_ticket = ticket(&server, &guest, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(
+            &shared_device,
+            "client-denied",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut client, "error").await["code"],
+        "grant_audience_mismatch"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_bound_to_a_workload_rejects_another_device() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "workload-owner@example.com").await;
+    let (guest, _) = register(&server, "workload-guest@example.com").await;
+    let (shared_device, _) = pair_device(&server, &owner, "Shared").await;
+    let (bound_device, bound_credential) = pair_device(&server, &guest, "Agent").await;
+    let (_other_device, other_credential) = pair_device(&server, &guest, "Laptop").await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": shared_device,
+            "granteeEmail": "workload-guest@example.com",
+            "allowedEvents": ["*"],
+            "workload": bound_device,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(grant["workload"], bound_device);
+    assert!(grant["audience"].is_null());
+
+    let other_ticket = ticket(&server, &other_credential, "device").await;
+    let mut other = connect(&server, &other_ticket).await;
+    read_type(&mut other, "welcome").await;
+    send_frame(
+        &mut other,
+        message(
+            &shared_device,
+            "wrong-workload",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut other, "error").await["code"],
+        "grant_audience_mismatch"
+    );
+
+    let bound_ticket = ticket(&server, &bound_credential, "device").await;
+    let mut bound = connect(&server, &bound_ticket).await;
+    read_type(&mut bound, "welcome").await;
+    send_frame(
+        &mut bound,
+        message(
+            &shared_device,
+            "right-workload",
+            "chat.send",
+            r#"{"text":"hi"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(read_type(&mut bound, "ack").await["status"], "queued");
+}
+
+#[tokio::test]
+async fn grant_binding_validation_rejects_bad_expiry_and_bindings() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "binding-owner@example.com").await;
+    let (_guest, _) = register(&server, "binding-guest@example.com").await;
+    let (device_id, _) = pair_device(&server, &owner, "Validated").await;
+
+    let past = airport_server::util::iso(airport_server::util::now_secs() - 60);
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "binding-guest@example.com",
+            "allowedEvents": ["*"],
+            "expiresAt": past,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 400, "a past deadline must be rejected: {body}");
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "binding-guest@example.com",
+            "allowedEvents": ["*"],
+            "workload": "w".repeat(129),
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "an over-long workload must be rejected: {body}"
+    );
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "binding-guest@example.com",
+            "allowedEvents": ["*"],
+            "workload": "one",
+            "audience": "two",
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "two different bindings could never match: {body}"
+    );
+
+    // The failures above must not have created a grant.
+    let (status, list) = get(&server, "/api/v1/grants", Some(&owner)).await;
+    assert_eq!(status, 200);
+    assert!(list["owned"].as_array().expect("owned").is_empty());
+}
+
+// --- Owner model (audit A-04) ------------------------------------------------
+
+/// The capability token configured on the test instance.
+const ADMIN_TOKEN: &str = "airport-admin-capability-for-tests-0123456789";
+
+/// A server that honours the admin capability. Without this the header is
+/// ignored, which is the safe default for a real deployment.
+async fn spawn_with_admin_capability() -> TestServer {
+    let mut config = Config::dev_defaults();
+    config.service_admin_token = Some(ADMIN_TOKEN.to_string());
+    spawn_with(config).await
+}
+
+/// Register an account with an explicit owner identity, as the operator would,
+/// then sign in.
+async fn register_owned(
+    server: &TestServer,
+    email: &str,
+    subject: &str,
+    kind: &str,
+) -> (String, String) {
+    let (status, body) = post_with_headers(
+        server,
+        "/api/v1/auth/register",
+        json!({
+            "email": email,
+            "password": PASSWORD,
+            "displayName": "Owned",
+            "ownerSubject": subject,
+            "ownerKind": kind,
+        }),
+        &[("x-airport-admin-capability", ADMIN_TOKEN)],
+    )
+    .await;
+    assert_eq!(status, 202, "registration failed: {body}");
+    sign_in(server, email).await
+}
+
+async fn get_as_admin(server: &TestServer, path: &str, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .get(format!("{}{path}", server.http))
+        .bearer_auth(token)
+        .header("x-airport-admin-capability", ADMIN_TOKEN)
+        .send()
+        .await
+        .expect("request");
+    decode(response).await
+}
+
+async fn post_as_admin(server: &TestServer, path: &str, body: Value, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{}{path}", server.http))
+        .bearer_auth(token)
+        .header("x-airport-admin-capability", ADMIN_TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .expect("request");
+    decode(response).await
+}
+
+async fn delete_as_admin(server: &TestServer, path: &str, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .delete(format!("{}{path}", server.http))
+        .bearer_auth(token)
+        .header("x-airport-admin-capability", ADMIN_TOKEN)
+        .send()
+        .await
+        .expect("request");
+    decode(response).await
+}
+
+async fn ticket_as_admin(server: &TestServer, token: &str, kind: &str) -> String {
+    let (status, body) =
+        post_as_admin(server, "/api/v1/tickets", json!({ "kind": kind }), token).await;
+    assert_eq!(status, 201, "admin ticket failed: {body}");
+    body["ticket"].as_str().expect("ticket").to_string()
+}
+
+/// User A must not see, manage, or connect to user B's device. The owner
+/// boundary is in Airport now, not only in the Website's map.
+#[tokio::test]
+async fn a_user_cannot_list_manage_or_connect_to_another_owners_device() {
+    let server = spawn().await;
+    let (alice, alice_id) =
+        register_owned(&server, "alice-a@example.com", "ekravo-user-a", "user").await;
+    let (bob, _bob_id) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _bob_credential) = pair_device(&server, &bob, "Bob's laptop").await;
+
+    // Listing is account-scoped, which is strictly inside the caller's owner
+    // scope, so another owner's device is absent.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&alice)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["devices"].as_array().expect("devices").is_empty(),
+        "user A must not see user B's devices: {body}"
+    );
+    // Bob still sees his own device.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&bob)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
+
+    // A known id is a scope violation, answered as such instead of pretending
+    // the device does not exist.
+    for path in [
+        format!("/api/v1/devices/{bob_device}"),
+        format!("/api/v1/devices/{bob_device}/rotate"),
+    ] {
+        let (status, body) = if path.ends_with("/rotate") {
+            post(&server, &path, json!({}), Some(&alice)).await
+        } else {
+            delete(&server, &path, &alice).await
+        };
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "owner_mismatch", "{path}: {body}");
+    }
+
+    // Connect: a ticket naming a device outside the caller's scope is refused at
+    // the handshake. The ticket is inserted directly so the check under test is
+    // the connect path, not ticket minting.
+    let raw_ticket = airport_server::auth::new_secret(32);
+    store::create_ticket(
+        &server.state.pool,
+        &airport_server::util::new_id("tkt"),
+        &sha256_hex(&raw_ticket),
+        &alice_id,
+        Some(&bob_device),
+        "device",
+        airport_server::util::now_secs() + 90,
+        false,
+    )
+    .await
+    .expect("ticket");
+    assert_eq!(
+        connect_status(&server, &raw_ticket).await,
+        403,
+        "a cross-owner device socket must be refused"
+    );
+}
+
+/// User A must not send into user B's mailbox, and a grant must never join two
+/// owners.
+#[tokio::test]
+async fn a_user_cannot_send_into_another_owners_mailbox_or_grant_their_device() {
+    let server = spawn().await;
+    let (alice, _alice_id) =
+        register_owned(&server, "alice-a@example.com", "ekravo-user-a", "user").await;
+    let (bob, _bob_id) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _bob_credential) = pair_device(&server, &bob, "Bob's laptop").await;
+    let (alice_device, _alice_credential) = pair_device(&server, &alice, "Alice's laptop").await;
+
+    // Sending across owners is `owner_mismatch`, not `forbidden`: the caller
+    // never had access, and the two cases must stay distinguishable.
+    let client_ticket = ticket(&server, &alice, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&bob_device, "cross-1", "chat.send", "{}"),
+    )
+    .await;
+    let error = read_type(&mut client, "error").await;
+    assert_eq!(error["code"], "owner_mismatch", "{error}");
+
+    // Creating a grant against Bob's device is a scope violation.
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": bob_device,
+            "granteeEmail": "alice-a@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&alice),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // Sharing Alice's own device with Bob would join two owners, so it is
+    // refused even though Alice owns the device.
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": alice_device,
+            "granteeEmail": "bob-b@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&alice),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // Nothing was created on either side.
+    let (_, list) = get(&server, "/api/v1/grants", Some(&alice)).await;
+    assert!(list["owned"].as_array().expect("owned").is_empty());
+}
+
+/// A `service` caller that presents the admin capability keeps today's
+/// shared-account behaviour; without it, it is confined like any other owner.
+#[tokio::test]
+async fn a_service_caller_with_the_admin_capability_acts_across_owners() {
+    let server = spawn_with_admin_capability().await;
+    let (service, _service_id) =
+        register_owned(&server, "website@example.com", "website", "service").await;
+    let (bob, _bob_id) =
+        register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (_guest, _guest_id) =
+        register_owned(&server, "guest-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _bob_credential) = pair_device(&server, &bob, "Bob's laptop").await;
+
+    // Without the capability the service account stays inside its own scope.
+    let (status, body) = get(&server, "/api/v1/devices?all=true", Some(&service)).await;
+    assert_eq!(status, 403, "{body}");
+    let client_ticket = ticket(&server, &service, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&bob_device, "no-cap-1", "chat.send", "{}"),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut client, "error").await["code"],
+        "owner_mismatch"
+    );
+
+    // The capability is only meaningful for a `service` owner: a `user` account
+    // that sends the same header is still confined.
+    let (status, body) = get_as_admin(&server, "/api/v1/devices?all=true", &bob).await;
+    assert_eq!(status, 403, "{body}");
+
+    // With the capability the admin listing spans owners and names them.
+    let (status, body) = get_as_admin(&server, "/api/v1/devices?all=true", &service).await;
+    assert_eq!(status, 200, "{body}");
+    let device = body["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .find(|device| device["id"] == bob_device.as_str())
+        .expect("Bob's device in the admin listing");
+    assert_eq!(device["owner"]["subject"], "ekravo-user-b");
+    assert_eq!(device["owner"]["kind"], "user");
+
+    // A send into Bob's mailbox is accepted without a grant, exactly as the
+    // shared service account worked before the owner model.
+    let admin_ticket = ticket_as_admin(&server, &service, "client").await;
+    let mut admin = connect(&server, &admin_ticket).await;
+    read_type(&mut admin, "welcome").await;
+    send_frame(
+        &mut admin,
+        message(&bob_device, "admin-1", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(read_type(&mut admin, "ack").await["status"], "queued");
+
+    // And it can create a grant inside Bob's scope. The grant belongs to Bob's
+    // account, not to the service account that created it.
+    let (status, body) = post_as_admin(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": bob_device,
+            "granteeEmail": "guest-b@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        &service,
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["granteeEmail"], "guest-b@example.com");
+    let (status, body) = get(&server, "/api/v1/grants", Some(&bob)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["owned"].as_array().expect("owned").len(),
+        1,
+        "the grant must belong to the device's owner: {body}"
+    );
+    let (status, body) = get(&server, "/api/v1/grants", Some(&service)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["owned"].as_array().expect("owned").is_empty(),
+        "the service account must not own another owner's grant: {body}"
+    );
+}
+
+/// Operator-driven registration without an owner identity keeps the pre-A-04
+/// behaviour: it joins the shared service scope, so a grant between two such
+/// accounts still works.
+#[tokio::test]
+async fn default_registration_keeps_the_shared_service_scope() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "shared-owner@example.com").await;
+    let (guest, _) = register(&server, "shared-guest@example.com").await;
+    let (device_id, _credential) = pair_device(&server, &owner, "Shared").await;
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "shared-guest@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, shared) = get(&server, "/api/v1/devices/shared", Some(&guest)).await;
+    assert_eq!(status, 200);
+    assert_eq!(shared["devices"].as_array().expect("shared").len(), 1);
+}
+
+/// Registration must not let an unauthenticated caller assert another tenant's
+/// owner subject. Without the capability the claim is rejected outright, and a
+/// plain account that does register lands in its own scope and cannot touch
+/// another account's device.
+#[tokio::test]
+async fn registration_cannot_assert_a_foreign_owner_subject() {
+    let server = spawn().await;
+
+    // A caller that names an owner without the operator capability is rejected.
+    let (status, body) = post(
+        &server,
+        "/api/v1/auth/register",
+        json!({
+            "email": "intruder@example.com",
+            "password": PASSWORD,
+            "ownerSubject": "ekravo-user-victim",
+            "ownerKind": "user",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+
+    // The rejected attempt created nothing.
+    let (status, _) = post(
+        &server,
+        "/api/v1/auth/login",
+        json!({ "email": "intruder@example.com", "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // `ownerKind` alone is the same claim and is rejected the same way.
+    let (status, body) = post(
+        &server,
+        "/api/v1/auth/register",
+        json!({
+            "email": "intruder@example.com",
+            "password": PASSWORD,
+            "ownerKind": "service",
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // A plain self-registration lands in its own scope: it can neither read,
+    // revoke, rotate nor grant another account's device.
+    let (victim, _) =
+        register_owned(&server, "victim@example.com", "ekravo-user-victim", "user").await;
+    let (victim_device, _) = pair_device(&server, &victim, "Victim's laptop").await;
+    let (intruder, _) = register_self(&server, "intruder@example.com").await;
+
+    let (status, body) = get(&server, "/api/v1/devices", Some(&intruder)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["devices"].as_array().expect("devices").is_empty(),
+        "a self-registered account must not see another owner's devices: {body}"
+    );
+
+    let (status, body) = delete(
+        &server,
+        &format!("/api/v1/devices/{victim_device}"),
+        &intruder,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    let (status, body) = post(
+        &server,
+        &format!("/api/v1/devices/{victim_device}/rotate"),
+        json!({}),
+        Some(&intruder),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": victim_device,
+            "granteeEmail": "intruder@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&intruder),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // The victim's device is still live and still visible to its owner.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&victim)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
+}
+
+/// The admin capability must work on the incident-response paths, not only on
+/// reads: a service caller with the capability revokes and rotates another
+/// owner's device, while the same caller without it gets `owner_mismatch`.
+#[tokio::test]
+async fn an_admin_can_revoke_and_rotate_another_owners_device() {
+    let server = spawn_with_admin_capability().await;
+    let (service, _) = register_owned(&server, "ops@example.com", "website", "service").await;
+    let (bob, _) = register_owned(&server, "bob-b@example.com", "ekravo-user-b", "user").await;
+    let (bob_device, _) = pair_device(&server, &bob, "Bob's laptop").await;
+
+    // Without the capability the service account is confined.
+    let (status, body) = delete(&server, &format!("/api/v1/devices/{bob_device}"), &service).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+    let (status, body) = post(
+        &server,
+        &format!("/api/v1/devices/{bob_device}/rotate"),
+        json!({}),
+        Some(&service),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "owner_mismatch", "{body}");
+
+    // With the capability the rotation applies to Bob's device, not the
+    // admin's account, so it answers 200 instead of the old misleading 404.
+    let (status, body) = post_as_admin(
+        &server,
+        &format!("/api/v1/devices/{bob_device}/rotate"),
+        json!({}),
+        &service,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["device"]["id"], bob_device.as_str(), "{body}");
+
+    // And the revoke succeeds the same way.
+    let (status, body) =
+        delete_as_admin(&server, &format!("/api/v1/devices/{bob_device}"), &service).await;
+    assert_eq!(status, 204, "{body}");
+
+    // The revoke is durable: Bob's device is gone from his list.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&bob)).await;
+    assert_eq!(status, 200);
+    assert!(
+        body["devices"].as_array().expect("devices").is_empty(),
+        "the revoked device must disappear for its owner: {body}"
+    );
+}
+
+/// A grant may join two accounts of the same owner (a tenant and one of its
+/// members). That is the branch a per-account registration would otherwise
+/// make unreachable, and both grant views must agree on it.
+#[tokio::test]
+async fn a_grant_between_two_accounts_in_one_owner_scope_is_received() {
+    let server = spawn().await;
+    let (tenant, _) = register_owned(
+        &server,
+        "tenant-admin@example.com",
+        "ekravo-tenant-x",
+        "tenant",
+    )
+    .await;
+    let (member, _) = register_owned(
+        &server,
+        "tenant-member@example.com",
+        "ekravo-tenant-x",
+        "user",
+    )
+    .await;
+    let (device_id, _) = pair_device(&server, &tenant, "Tenant printer").await;
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "tenant-member@example.com",
+            "allowedEvents": ["chat.*"],
+        }),
+        Some(&tenant),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    let (status, body) = get(&server, "/api/v1/grants", Some(&member)).await;
+    assert_eq!(status, 200, "{body}");
+    let received = body["received"].as_array().expect("received");
+    assert_eq!(received.len(), 1, "{body}");
+    assert_eq!(received[0]["deviceId"], device_id.as_str(), "{body}");
+
+    let (status, body) = get(&server, "/api/v1/devices/shared", Some(&member)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
 }

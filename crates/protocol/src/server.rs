@@ -86,6 +86,12 @@ pub struct MessageOrigin {
     /// Sender's long-term X25519 public key, if it advertised one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// SHA-256 fingerprint of `public_key`, so a recipient can compare the key
+    /// against its pin without deriving one from a relay-supplied string. The
+    /// fingerprint is a convenience, not proof: only the local pin decides
+    /// whether a key is trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 /// A message delivered to its recipient.
@@ -105,6 +111,11 @@ pub struct RelayedMessage {
     pub content_type: ContentType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enc: Option<Encryption>,
+    /// Fingerprint of the long-term key this ciphertext was addressed to. A
+    /// recipient compares it with the fingerprint of its own key: a mismatch
+    /// means the message was sealed to a key the recipient does not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub created_at: i64,
@@ -123,6 +134,7 @@ impl RelayedMessage {
         payload: String,
         content_type: ContentType,
         enc: Option<Encryption>,
+        recipient_fingerprint: Option<String>,
         reply_to: Option<String>,
         created_at: i64,
         expires_at: Option<i64>,
@@ -138,6 +150,7 @@ impl RelayedMessage {
             payload,
             content_type,
             enc,
+            recipient_fingerprint,
             reply_to,
             created_at,
             expires_at,
@@ -376,5 +389,62 @@ impl GrantRevokedFrame {
             device_id: device_id.into(),
             at,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(fingerprint: Option<&str>) -> MessageOrigin {
+        MessageOrigin {
+            user_id: "usr_1".into(),
+            device_id: Some("dev_1".into()),
+            device_name: Some("Laptop".into()),
+            connection_id: "conn_1".into(),
+            public_key: Some("a2V5".into()),
+            fingerprint: fingerprint.map(str::to_string),
+        }
+    }
+
+    fn relayed(fingerprint: Option<&str>, recipient: Option<&str>) -> RelayedMessage {
+        RelayedMessage::new(
+            "dlv_1".into(),
+            "msg_1".into(),
+            Some(1),
+            origin(fingerprint),
+            "chat.send".into(),
+            "{}".into(),
+            ContentType::Json,
+            None,
+            recipient.map(str::to_string),
+            None,
+            1_767_225_600,
+            None,
+        )
+    }
+
+    #[test]
+    fn the_envelope_carries_both_fingerprints() {
+        let frame = relayed(Some("ebba d97f"), Some("10f7 6ce3"));
+        let wire = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(wire["from"]["fingerprint"], "ebba d97f");
+        assert_eq!(wire["recipientFingerprint"], "10f7 6ce3");
+
+        // Round-trips: a recipient reads the same values back.
+        let decoded: RelayedMessage = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn a_frame_without_fingerprints_stays_byte_compatible() {
+        let wire = serde_json::to_value(relayed(None, None)).expect("serialize");
+        assert!(wire.get("recipientFingerprint").is_none());
+        assert!(wire["from"].get("fingerprint").is_none());
+
+        // Older peers omit both fields; they must still parse.
+        let legacy: RelayedMessage = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(legacy.from.fingerprint, None);
+        assert_eq!(legacy.recipient_fingerprint, None);
     }
 }

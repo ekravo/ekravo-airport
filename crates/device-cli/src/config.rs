@@ -2,6 +2,7 @@
 //! owner-only permissions; on systems with a credential store, a production
 //! client should move the credential there (see docs/integration.md).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,11 @@ pub struct DeviceConfig {
     /// Base64 X25519 static secret.
     pub private_key: String,
     pub public_key: String,
+    /// Pinned peer keys, `{peerId: fingerprint}`. Written on first contact
+    /// (TOFU) and never replaced: a peer whose key changes is refused until
+    /// this device is paired again. See [`crate::pins`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_keys: BTreeMap<String, String>,
 }
 
 // Hand-written so a `{:?}` of the config - in a log line, an error, or a panic
@@ -31,6 +37,7 @@ impl std::fmt::Debug for DeviceConfig {
             .field("credential", &"<redacted>")
             .field("private_key", &"<redacted>")
             .field("public_key", &self.public_key)
+            .field("peer_keys", &self.peer_keys.len())
             .finish()
     }
 }
@@ -235,6 +242,7 @@ mod tests {
             credential: "airport_dev_credential_secret".into(),
             private_key: "cHJpdmF0ZS1rZXktbWF0ZXJpYWw=".into(),
             public_key: "cHVibGljLWtleQ==".into(),
+            peer_keys: BTreeMap::new(),
         }
     }
 
@@ -263,6 +271,45 @@ mod tests {
         assert_eq!(decoded.credential, config.credential);
         assert_eq!(decoded.private_key, config.private_key);
         assert_eq!(decoded.public_key, config.public_key);
+        assert_eq!(decoded.peer_keys, config.peer_keys);
+    }
+
+    #[test]
+    fn pinned_peer_keys_round_trip_and_older_configs_still_load() {
+        let mut config = sample();
+        config.peer_keys.insert(
+            "dev_2".into(),
+            "ebba d97f 4787 55d9 0c8f 34be c044 44dc 8b00 25d5 fc09 ed35 23aa 5d17 e605 9d86"
+                .into(),
+        );
+        let encoded = serde_json::to_string(&config).expect("serialize");
+        assert!(
+            encoded.contains("peer_keys"),
+            "pins are persisted: {encoded}"
+        );
+        let decoded: DeviceConfig = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.peer_keys, config.peer_keys);
+
+        // A config written before pins existed has no `peer_keys` field and must
+        // still load, with an empty pin set rather than a hard failure.
+        let legacy = serde_json::json!({
+            "server": "https://airport.example.com",
+            "device_id": "dev_1",
+            "device_name": "Laptop",
+            "credential": "airport_dev_credential_secret",
+            "private_key": "cHJpdmF0ZS1rZXktbWF0ZXJpYWw=",
+            "public_key": "cHVibGljLWtleQ==",
+        });
+        let decoded: DeviceConfig =
+            serde_json::from_value(legacy).expect("a legacy config must load");
+        assert!(decoded.peer_keys.is_empty());
+
+        // An empty pin set is not written, so a config without pins stays clean.
+        let encoded = serde_json::to_string(&sample()).expect("serialize");
+        assert!(
+            !encoded.contains("peer_keys"),
+            "no empty pin map: {encoded}"
+        );
     }
 
     /// A scratch directory that removes itself, so tests never touch the real

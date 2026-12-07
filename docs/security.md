@@ -51,9 +51,11 @@ These are outside the design, not gaps waiting to be closed:
 - **Metadata.** The relay knows and stores the routing envelope: see
   [Metadata and enumeration](#metadata-and-enumeration). There is no cover
   traffic and no padding, so message sizes and timing are visible.
-- **Key authenticity.** Nothing verifies that a device's published public key
-  belongs to that device. There is no fingerprint comparison, pinning, or
-  transparency log.
+- **A substituted key on the very first contact.** Clients pin a peer's key the
+  first time they use it (TOFU), so a key substituted *later* is refused and
+  surfaces `peer_key_changed`. A relay that substitutes the key on that first
+  exchange is not detected unless the user compares fingerprints out of band.
+  There is still no transparency log.
 - **Device attestation.** A compromised device is an authenticated device. Its
   credential plus its local private key read all queued mail for it, and
   revoking it re-keys nothing that was already delivered.
@@ -118,14 +120,35 @@ with `forbidden` and the connection is closed. This stops a ticket holder from
 substituting their own key and receiving the device's replies, and stops a
 missing field from downgrading replies to plaintext.
 
-There is no key-rotation endpoint. `POST /devices/pair` writes `public_key` only
-when the device is created, and rotating a device credential does not touch the
-key. A device whose local key no longer matches — a regenerated keystore, a
-restored backup, or a client that never persisted its identity — is disconnected
-on every connect until it re-pairs. Re-pairing mints a **new** `deviceId`, so
-every grant and every queued mailbox row for the old id is orphaned and the
-grantee must be granted access to the new id. Plan for this before shipping a
-client that can lose its identity.
+Every key has a **fingerprint**: `SHA-256(publicKey)` over the base64 string as
+it appears on the wire, lowercase hex grouped in fours
+(`ebba d97f 4787 55d9 …`). It is exposed as `publicKeyFingerprint` on the device
+DTO, as `from.fingerprint` on every relayed message, and as
+`recipientFingerprint` (the fingerprint of the key the ciphertext was addressed
+to). The device CLI prints it after `pair` and in `status`, so a user can compare
+it with the one the client shows.
+
+The fingerprint is only useful because the endpoints pin it: see
+[Peer key pinning](#peer-key-pinning-tofu).
+
+A device's key can be replaced without re-pairing.
+`POST /devices/{id}/rotate-key` updates `public_key` and its fingerprint on the
+same `deviceId`, so every grant and queued mailbox row stays attached. It
+requires the owner's access token or the device's own credential, validates the
+new key, and takes the fingerprint the caller last saw as a compare-and-swap
+precondition. A concurrent rotation that is working from a stale fingerprint
+fails with `409` instead of overwriting the winner. Each successful rotation
+writes an `audit_events` row with the acting account, the device, the time, and
+the old and new fingerprints, so a key change can be distinguished from a relay
+substitution after the fact.
+
+Rotation is still visible to every peer. Pins are keyed by `deviceId`, and a
+`deviceId` keeps its identity across a rotation, so a peer that pinned the old
+key refuses the new one with `peer_key_changed` until the user confirms the new
+fingerprint out of band and re-pins it. Rotation therefore fixes the server side
+of a lost or compromised key without silently extending trust: re-pairing is no
+longer required to change the key, and no peer accepts the new key without an
+out-of-band fingerprint check.
 
 ## Transport
 
@@ -232,14 +255,13 @@ re-label or replay a ciphertext under a different id without detection.
 
 ### Properties
 
-- **Airport cannot read the payload when the sender encrypts, and only against a
-  passive relay.** The recipient's long-term public key is whatever the server
-  last stored on the device row, and nothing in the client or in the device CLI
-  verifies that key out of band — there is no fingerprint comparison and no
-  pinning step. A hostile or compromised server can hand a sender a substituted
-  key and read everything. Treat E2EE as protection against a passive relay and
-  against payloads sitting in the database, not against an operator who wants
-  your traffic.
+- **Airport cannot read the payload when the sender encrypts.** The recipient's
+  long-term public key is whatever the server last stored on the device row, so
+  both ends check it against a locally pinned fingerprint before using it (see
+  below). A hostile or compromised server can hand out a substituted key, but it
+  cannot do so silently: the pin refuses it and the client reports
+  `peer_key_changed`. It can still deny service by withholding or reordering
+  messages, and it can substitute a key on the very first exchange.
 - A new ephemeral key per message gives forward secrecy *against compromise of
   that ephemeral key*: it exposes that one message, not the others.
 - Compromise of a recipient's long-term private key exposes messages encrypted to
@@ -257,6 +279,35 @@ re-label or replay a ciphertext under a different id without detection.
 - The server validates the header shape (algorithm, 32-byte key, 12-byte nonce,
   minimum ciphertext length) and rejects an all-zero public key. It cannot
   validate authenticity or bind a key to a device.
+### Peer key pinning (TOFU)
+
+A relay is not a trust anchor. Each endpoint therefore remembers the key it first
+used for a peer and refuses a different one afterwards:
+
+- The **device CLI** persists `{peerId: fingerprint}` in
+  `<config>/ekravo-airport/device.json` (`peerKeys`). The pin is written only
+  after a frame decodes successfully, so a single forged frame cannot pin a key.
+  A device is keyed by its `deviceId`; a client connection, which has no device
+  id, is keyed by its `connectionId`, which still catches a key swapped
+  mid-session. A changed key is refused with `peer_key_changed` and the frame is
+  left unacknowledged, so nothing is silently lost.
+- The **TypeScript SDK** exposes `pinPeerKey(peerId, publicKey)` and
+  `verifyPeerKey(peerId, publicKey)`. `verifyPeerKey` pins on first use and
+  throws `peer_key_changed` on a mismatch; `seal` and `open` go through it, so a
+  reply is never encrypted to `from.publicKey` unchecked. Load pins from your own
+  storage through the `peerKeyPins` option and persist them from `onPeerKeyPin`.
+- Both also check the relay-supplied fingerprint against the key it came with
+  (`peer_fingerprint_mismatch`) and check `recipientFingerprint` against the
+  local key (`recipient_key_mismatch`).
+
+**A changed key is accepted only by re-pinning it out of band.** `airport-device
+logout` removes the config, and with it every pin; `pinPeerKey` is the SDK
+equivalent and must be called only after the user confirms the new fingerprint
+out of band. A server-side key rotation (see [Key changes](#key-changes)) does
+not bypass this: the `deviceId` is unchanged, so the old pin still applies and
+the peer keeps refusing the new key until the user re-pins it. There is no
+"trust anyway" path, because that would hand the decision back to the relay.
+
 - Plaintext mode exists for compatibility and debugging. Set
   `AIRPORT_REQUIRE_E2EE=true` to refuse unencrypted application messages. This
   affects every client, including devices that only speak plaintext.

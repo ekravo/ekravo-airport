@@ -4,6 +4,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::error::{is_unique_violation, ApiError};
 use crate::extract::{ApiJson, AuthUser};
@@ -22,6 +24,59 @@ pub struct CreateGrantRequest {
     // only so that omission can be rejected with a `400` instead of the
     // generic `422` serde produces; `None` is never accepted.
     pub allowed_events: Option<Vec<String>>,
+    /// RFC 3339 deadline. Omitted or `null` means the grant never expires.
+    pub expires_at: Option<String>,
+    /// Optional workload label the grant is bound to.
+    pub workload: Option<String>,
+    /// Optional audience identifier the requester must match.
+    pub audience: Option<String>,
+}
+
+/// Upper bound for `workload` and `audience`. Both are compared verbatim, so a
+/// longer value would only add storage and response noise.
+const MAX_GRANT_BINDING: usize = 128;
+
+/// Parse an optional RFC 3339 deadline and reject anything that is not in the
+/// future. A deadline equal to "now" is already expired, so it is rejected as
+/// well rather than creating a grant that cannot be used.
+fn parse_expires_at(raw: Option<String>) -> Result<Option<i64>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let parsed = OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|_| ApiError::bad_request("expiresAt must be an RFC 3339 timestamp"))?;
+    let seconds = parsed.unix_timestamp();
+    if seconds <= now_secs() {
+        return Err(ApiError::bad_request("expiresAt must be in the future"));
+    }
+    Ok(Some(seconds))
+}
+
+/// Trim an optional binding, reject control characters and over-long values,
+/// and treat an empty string as absent.
+fn clean_binding(field: &str, raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.chars().count() > MAX_GRANT_BINDING {
+        return Err(ApiError::bad_request(format!(
+            "{field} must be {MAX_GRANT_BINDING} characters or fewer"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(Some(value.to_string()))
 }
 
 #[derive(Debug, Serialize)]
@@ -34,6 +89,10 @@ pub struct OwnedGrantDto {
     pub label: Option<String>,
     pub allowed_events: Vec<String>,
     pub created_at: String,
+    /// `null` when the grant never expires.
+    pub expires_at: Option<String>,
+    pub workload: Option<String>,
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +104,10 @@ pub struct ReceivedGrantDto {
     pub label: Option<String>,
     pub allowed_events: Vec<String>,
     pub created_at: String,
+    /// `null` when the grant never expires.
+    pub expires_at: Option<String>,
+    pub workload: Option<String>,
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -76,7 +139,7 @@ fn patterns_of(grant: &GrantRow) -> Vec<String> {
 
 pub async fn create(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, owner }: AuthUser,
     ApiJson(request): ApiJson<CreateGrantRequest>,
 ) -> Result<(StatusCode, Json<OwnedGrantDto>), ApiError> {
     // Grant creation looks accounts up by email. Rate limiting it per account
@@ -93,7 +156,13 @@ pub async fn create(
         .await?
         .filter(|device| device.revoked_at.is_none())
         .ok_or_else(|| ApiError::not_found("device not found"))?;
-    if device.user_id != user_id {
+    // Owner first: a device in another owner's scope is a scope violation, not
+    // a missing resource. A service caller that presented the admin capability
+    // may act inside that other scope, which is today's shared-account
+    // behaviour. A different account in the *same* scope keeps the old 404,
+    // because that is an ordinary "not your device".
+    owner.require(&device.owner_subject)?;
+    if device.user_id != user_id && !owner.is_admin() {
         return Err(ApiError::not_found("device not found"));
     }
 
@@ -104,6 +173,14 @@ pub async fn create(
     if grantee.id == user_id {
         return Err(ApiError::bad_request(
             "you already have access to your own devices",
+        ));
+    }
+    // A grant never crosses owners. The admin capability lets a service caller
+    // create a grant *inside* another scope; it does not let one grant join two
+    // scopes, because that would move the boundary back into the Website.
+    if grantee.owner_subject != device.owner_subject {
+        return Err(ApiError::owner_mismatch(
+            "a grant cannot cross owner boundaries",
         ));
     }
 
@@ -125,11 +202,27 @@ pub async fn create(
     let allowed_json = serde_json::to_string(&allowed_events)
         .map_err(|_| ApiError::internal("could not store the grant"))?;
 
+    let expires_at = parse_expires_at(request.expires_at)?;
+    let workload = clean_binding("workload", request.workload)?;
+    let audience = clean_binding("audience", request.audience)?;
+    // Two different bindings cannot both match one requester, so such a grant
+    // would be dead on arrival. Reject it instead of creating an unusable row.
+    if let (Some(workload), Some(audience)) = (&workload, &audience) {
+        if workload != audience {
+            return Err(ApiError::bad_request(
+                "workload and audience must match when both are set",
+            ));
+        }
+    }
+
     let grant = GrantRow {
         id: new_id("grant"),
         device_id: device.id.clone(),
-        owner_user_id: user_id.clone(),
+        // The grant belongs to the device's account, not to the actor: an
+        // admin creating it inside another scope must not appear as its owner.
+        owner_user_id: device.user_id.clone(),
         grantee_user_id: grantee.id.clone(),
+        owner_subject: device.owner_subject.clone(),
         label: request
             .label
             .as_deref()
@@ -139,6 +232,9 @@ pub async fn create(
         allowed_events: allowed_json,
         created_at: now_secs(),
         revoked_at: None,
+        expires_at,
+        workload,
+        audience,
     };
     if let Err(error) = store::create_grant(&state.pool, &grant).await {
         match &error {
@@ -162,13 +258,16 @@ pub async fn create(
             label: grant.label,
             allowed_events,
             created_at: iso(grant.created_at),
+            expires_at: grant.expires_at.map(iso),
+            workload: grant.workload,
+            audience: grant.audience,
         }),
     ))
 }
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, owner }: AuthUser,
 ) -> Result<Json<GrantListResponse>, ApiError> {
     let owned_rows = store::grants_owned_by(&state.pool, &user_id).await?;
     let mut owned = Vec::new();
@@ -188,6 +287,9 @@ pub async fn list(
             label: grant.label,
             allowed_events,
             created_at: iso(grant.created_at),
+            expires_at: grant.expires_at.map(iso),
+            workload: grant.workload,
+            audience: grant.audience,
         });
     }
 
@@ -203,6 +305,12 @@ pub async fn list(
         if device.revoked_at.is_some() {
             continue;
         }
+        // Defence in depth, matching `devices::shared`: a grant is created only
+        // within one owner scope, so this cannot normally fire, but the two
+        // views of the same rows must not disagree if one ever crosses owners.
+        if !owner.can_access(&device.owner_subject) {
+            continue;
+        }
         let allowed_events = patterns_of(&grant);
         received.push(ReceivedGrantDto {
             id: grant.id,
@@ -211,6 +319,9 @@ pub async fn list(
             label: grant.label,
             allowed_events,
             created_at: iso(grant.created_at),
+            expires_at: grant.expires_at.map(iso),
+            workload: grant.workload,
+            audience: grant.audience,
         });
     }
 
@@ -221,12 +332,13 @@ pub async fn list(
 /// existence is not confirmed.
 pub async fn revoke(
     State(state): State<Arc<AppState>>,
-    AuthUser { user_id }: AuthUser,
+    AuthUser { user_id, owner }: AuthUser,
     Path(grant_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let grant = store::grant_by_id(&state.pool, &grant_id)
         .await?
         .ok_or_else(|| ApiError::not_found("grant not found"))?;
+    owner.require(&grant.owner_subject)?;
     if grant.owner_user_id != user_id && grant.grantee_user_id != user_id {
         return Err(ApiError::not_found("grant not found"));
     }

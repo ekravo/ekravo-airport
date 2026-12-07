@@ -8,6 +8,8 @@ import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha256";
 
 import {
+  fingerprintsMatch,
+  publicKeyFingerprint,
   E2EE_ALG,
   bytesToText,
   exportSecret,
@@ -129,4 +131,28 @@ test("a private key stays out of JSON.stringify and console.log", () => {
   const restored = identityFromSecret(exportSecret(identity));
   assert.deepEqual(restored.secretKey, identity.secretKey);
   assert.equal(restored.publicKey, identity.publicKey);
+});
+
+test("a fingerprint is stable, grouped in fours, and matches the Rust vector", () => {
+  // The same key and digest the Rust server, device CLI, and SDK tests assert.
+  const key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+  const expected =
+    "ebba d97f 4787 55d9 0c8f 34be c044 44dc 8b00 25d5 fc09 ed35 23aa 5d17 e605 9d86";
+
+  assert.equal(publicKeyFingerprint(key), expected);
+  assert.equal(publicKeyFingerprint(key), publicKeyFingerprint(key));
+  const groups = publicKeyFingerprint(key).split(" ");
+  assert.equal(groups.length, 16);
+  assert.ok(groups.every((group) => /^[0-9a-f]{4}$/.test(group)));
+
+  // A different key never shares a fingerprint.
+  assert.notEqual(
+    publicKeyFingerprint("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="),
+    expected,
+  );
+
+  // Pins compare ignoring case and whitespace, but never match an empty pin.
+  assert.ok(fingerprintsMatch(expected.replaceAll(" ", "").toUpperCase(), expected));
+  assert.ok(!fingerprintsMatch(expected, ""));
+  assert.ok(!fingerprintsMatch("", ""));
 });

@@ -1,8 +1,9 @@
 # HTTP API
 
-`/api/v1` is the base path for everything except the probes, `/version`, and the
-WebSocket upgrade, which are absolute paths (`/healthz`, `/readyz`, `/version`,
-`/v1/connect`). All request and response bodies are JSON.
+`/api/v1` is the base path for everything except the probes, `/version`,
+`/metrics`, and the WebSocket upgrade, which are absolute paths (`/healthz`,
+`/readyz`, `/version`, `/metrics`, `/v1/connect`). All request and response
+bodies are JSON, except `/metrics`, which is the Prometheus text exposition.
 
 Every failure — including a malformed body, an unknown route, and a wrong
 method — uses the same envelope:
@@ -30,7 +31,7 @@ Response headers:
 
 - `/api/v1` responses carry `Cache-Control: no-store`, because they can contain
   tokens or account details. Error responses carry it on every route. The probes,
-  `/version`, and `/v1/connect` do not.
+  `/version`, and `/v1/connect` do not. `/metrics` sets it itself.
 - The 30-second request timeout applies to `/api/v1` only. `/readyz` bounds
   itself to 2 seconds; the probes and `/version` have no timeout.
 - `/api/v1` bodies over `AIRPORT_MAX_FRAME_BYTES` are refused with `413
@@ -50,6 +51,7 @@ Unix seconds.
 | GET | `/healthz` | none |
 | GET | `/readyz` | none |
 | GET | `/version` | none |
+| GET | [`/metrics`](#get-metrics) | none |
 | POST | [`/api/v1/auth/register`](#post-authregister) | none |
 | POST | [`/api/v1/auth/login`](#post-authlogin) | none |
 | POST | [`/api/v1/auth/refresh`](#post-authrefresh) | none |
@@ -61,6 +63,7 @@ Unix seconds.
 | GET | [`/api/v1/devices/shared`](#get-devicesshared) | user |
 | DELETE | [`/api/v1/devices/{id}`](#delete-devicesid) | user |
 | POST | [`/api/v1/devices/{id}/rotate`](#post-devicesidrotate) | user |
+| POST | [`/api/v1/devices/{id}/rotate-key`](#post-devicesidrotate-key) | user or device |
 | GET | [`/api/v1/grants`](#get-grants) | user |
 | POST | [`/api/v1/grants`](#post-grants) | user |
 | DELETE | [`/api/v1/grants/{id}`](#delete-grantsid) | user (owner or grantee) |
@@ -74,7 +77,8 @@ Every example below uses these shell variables. `jq` is required.
 ```bash
 export BASE_URL=http://127.0.0.1:8787
 
-# First account on a fresh instance; 409 if it already exists.
+# Create the account if it is missing; the answer is the same whether or not it
+# already existed. Sign in afterwards to get a session.
 curl -s -X POST "$BASE_URL/api/v1/auth/register" \
   -H 'content-type: application/json' \
   -d '{"email":"you@example.com","password":"at least 10 characters","displayName":"You"}'
@@ -87,7 +91,8 @@ export TOKEN=$(curl -s -X POST "$BASE_URL/api/v1/auth/login" \
 curl -s "$BASE_URL/api/v1/me" -H "authorization: Bearer $TOKEN"
 ```
 
-`register` and `login` return the same shape, so either can fill `$TOKEN`:
+`register` always answers `202` with a fixed body, so it never reveals whether
+an address is already taken; `login` is what returns the session:
 
 ```json
 {
@@ -138,6 +143,37 @@ traffic, not restart the process.
 { "name": "ekravo-airport", "version": "0.1.0", "protocolVersion": 1 }
 ```
 
+### `GET /metrics`
+
+`200`, `Content-Type: text/plain; version=0.0.4; charset=utf-8`: the Prometheus
+text exposition format, rendered on scrape from atomics in `AppState`.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `airport_connections_active` | gauge | Registered WebSocket connections |
+| `airport_connections_opened_total` | counter | Sockets accepted since start |
+| `airport_connections_closed_total` | counter | Sockets whose task ended since start |
+| `airport_queue_depth` | gauge | Mailbox rows not yet acknowledged |
+| `airport_ack_latency_seconds` | histogram | Seconds from mailbox insert to ack (buckets 0.1 s … 1 h, plus `+Inf`) |
+| `airport_acks_applied_total` | counter | Acknowledgements applied to a mailbox row |
+| `airport_hello_rejected_total` | counter | `hello` frames refused for not repeating the registered public key |
+| `airport_dead_letters_total` | counter | Unacked messages moved to `dead_letter` by the retention sweep |
+| `airport_uptime_seconds` | gauge | Seconds since the process started |
+| `airport_metrics_scrape_errors_total` | counter | Scrapes that could not read a series they report |
+
+**No authentication.** Airport has no operator-only route and therefore no
+operator credential to gate this with, and a new shared secret would have to be
+distributed to every scraper. The series are aggregate counts and timings: no
+message content, no account, device, or connection identifiers, so cardinality
+is constant. Operators must expose the listener only to the scraper (loopback or
+a private network); the endpoint is safe to scrape but is not intended for the
+public listener. Revisit this if a series with account-level labels is added.
+
+`airport_queue_depth` is a table read (`COUNT(*) … WHERE acked_at IS NULL`,
+covered by the `messages_pending` partial index) rather than a maintained
+counter: the retention sweep, grant revocation, and message TTL all delete rows
+without going through the delivery path, so a counter would drift.
+
 ## Accounts
 
 ### `POST /auth/register`
@@ -150,8 +186,20 @@ No authentication. The first account is always allowed, even with
 | `email` | string | yes | Trimmed and lowercased; at most 254 characters; one `@` with a dot in the domain |
 | `password` | string | yes | 10–256 characters |
 | `displayName` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
+| `ownerSubject` | string | no | Opaque Ekravo user or tenant id the account acts for; trimmed, at most 128 characters, no control characters |
+| `ownerKind` | string | no | `user`, `tenant`, or `service`. See [Owner model](#owner-model) |
 
-Response `201`: the auth response shown above.
+Response `202`: a fixed acknowledgement, identical for a new address and for one
+that is already registered:
+
+```json
+{ "status": "accepted", "message": "registration received; sign in with your email and password to continue" }
+```
+
+No session is issued. `register` is therefore not an account-enumeration oracle:
+the status, the body, and the Argon2id work are the same either way. Call
+[`login`](#post-authlogin) to obtain an access token. A duplicate registration
+leaves the stored password hash untouched.
 
 Errors:
 
@@ -159,7 +207,6 @@ Errors:
 | --- | --- |
 | 400 | Invalid email or password length |
 | 403 | Registration is closed and an account already exists |
-| 409 | Email already registered |
 | 429 | Over the per-IP or per-email attempt budget |
 
 ```bash
@@ -226,6 +273,62 @@ Response `200`:
 ```
 
 `devices` counts active (non-revoked) devices. `401` for a missing or stale token.
+The account's owner identity is deliberately not exposed here; see
+[Owner model](#owner-model).
+
+## Owner model
+
+Airport, not the Website, is the authorization boundary between Ekravo users
+(audit A-04). Every account carries an **owner identity**:
+
+| Field | Meaning |
+| --- | --- |
+| `ownerSubject` | Opaque Ekravo user or tenant id. Fixed at registration; a later request cannot move an account into another owner's scope. |
+| `ownerKind` | `user` (one person), `tenant` (several accounts and devices), or `service` (a backend acting for users, such as the Website). |
+
+A device inherits its account's owner at pairing time. Every grant and every
+queued mailbox row is bound to the owner subject of the device it belongs to.
+A grant **never** crosses owners: the grantee must be in the same owner scope as
+the device.
+
+Rules enforced on every read and write path (device list, connect, mailbox
+send/receive, grant create/revoke, presence):
+
+* A caller acts only within its own owner subject. A device, grant, or mailbox
+  row in another scope is refused with `403 owner_mismatch`, not `404`. The
+  distinction matters: `not_found` means the id is wrong, `owner_mismatch` means
+  the caller reached into another owner's scope.
+* A `service` caller may act across owners only when it presents the admin
+  capability: the `x-airport-admin-capability` header carrying
+  `AIRPORT_SERVICE_ADMIN_TOKEN`. Without it, a service account is confined
+  exactly like any other owner. A `user` or `tenant` account is never widened,
+  whatever header it sends. An instance with no `AIRPORT_SERVICE_ADMIN_TOKEN`
+  configured never honours the header.
+* `GET /devices?all=true` lists every device on the instance and includes each
+  device's `owner` object. It requires the admin capability; any other caller
+  gets `403`.
+* Only the operator may assign an owner identity. `ownerSubject` and
+  `ownerKind` are honoured only when the registration request presents the
+  admin capability; a plain self-registration that supplies either is rejected
+  with `400`. Without an assigned identity a self-registered account is bound
+  to its own user id, so two self-registered accounts are two owners.
+  Operator-driven registration that names no owner keeps the shared
+  `legacy-service` scope of the pre-A-04 deployment.
+
+```bash
+# One account per Ekravo user: the boundary now lives in Airport, and only the
+# operator may place the account in that owner's scope.
+curl -s -X POST "$BASE_URL/api/v1/auth/register" \
+  -H 'content-type: application/json' \
+  -H "x-airport-admin-capability: $AIRPORT_SERVICE_ADMIN_TOKEN" \
+  -d '{"email":"alice@example.com","password":"at least 10 characters",
+       "ownerSubject":"ekravo-user-1234","ownerKind":"user"}'
+
+# Operator-only: list every owner's devices.
+curl -s "$BASE_URL/api/v1/devices?all=true" \
+  -H "authorization: Bearer $ACCESS_TOKEN" \
+  -H "x-airport-admin-capability: $AIRPORT_SERVICE_ADMIN_TOKEN"
+```
 
 ## Devices
 
@@ -344,6 +447,9 @@ device, and removes it from future listings and from grantees' shared-device
 lists. `404` if the id is malformed or does not belong to this account.
 
 ```bash
+A device in another owner's scope is `403 owner_mismatch`; a device in the same
+scope that belongs to another account is `404`, exactly as before.
+
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE_URL/api/v1/devices/$DEVICE_ID" \
   -H "authorization: Bearer $TOKEN"
 ```
@@ -365,6 +471,58 @@ must re-authenticate with the new credential. See
 
 Errors: `401` missing or stale token, `404` unknown id or not owned by the caller.
 
+### `POST /devices/{id}/rotate-key`
+
+Auth: a user access token, or the credential of the device named in the path. A
+device credential may rotate only its own key.
+
+Replaces the device's long-term public key **in place**. The `deviceId` does not
+change, so every grant and queued mailbox row stays attached to the device;
+re-pairing is no longer the only way to change a key.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `publicKey` | string | yes | Base64 of exactly 32 non-zero X25519 bytes |
+| `expectedFingerprint` | string | yes, unless the device has no key | The `publicKeyFingerprint` the caller last saw; compared ignoring case and whitespace |
+
+Response `200`:
+
+```json
+{
+  "device": { "id": "dev_…", "name": "Laptop", "platform": "macos-arm64", "publicKey": "…", "publicKeyFingerprint": "…", "online": false, "createdAt": "2026-01-01T00:00:00Z", "lastSeenAt": null },
+  "auditEventId": "aud_…"
+}
+```
+
+`expectedFingerprint` is a compare-and-swap precondition. The update only applies
+while the stored `public_key` still matches it, so two concurrent rotations
+cannot both win: the loser gets `409 conflict` and the stored key is left
+touched by the winner only. Re-read the device (`GET /devices`) and retry with
+the new fingerprint.
+
+Side effects: the live socket receives `revoked` with reason
+`"device key was rotated"` and is closed, so the device reconnects and sends a
+`hello` bound to the new key. An `audit_events` row records the acting account,
+the device, the time, and the old and new fingerprints. The credential is not
+changed; use [`POST /devices/{id}/rotate`](#post-devicesidrotate) for that.
+
+Errors: `400` invalid `publicKey`; `401` missing, malformed, or stale
+credential; `403` a device credential for a different device; `404` unknown id or
+not owned by the caller; `409` stale `expectedFingerprint` (a concurrent rotation
+won).
+
+Peers pin the old fingerprint, and the `deviceId` keeps its identity across a
+rotation, so a peer refuses the new key with `peer_key_changed` until the user
+confirms the new fingerprint out of band and re-pins it. See
+[security.md](security.md#key-changes).
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/devices/$DEVICE_ID/rotate-key" \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"publicKey":"…","expectedFingerprint":"ebba d97f 4787 55d9 …"}'
+```
+
 ## Grants
 
 ### `POST /grants`
@@ -377,6 +535,9 @@ Auth: user access token. Shares one of your devices with another account.
 | `granteeEmail` | string | yes | Normalised like a login email; must be an existing account |
 | `label` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
 | `allowedEvents` | string[] | yes | 1–20 patterns |
+| `expiresAt` | string | no | RFC 3339 deadline; must be in the future. Omitted or `null` means the grant never expires |
+| `workload` | string | no | Trimmed; at most 128 characters, no control characters. Binds the grant to that workload; `null` means no binding |
+| `audience` | string | no | Trimmed; same bounds as `workload`. The requesting connection must match it; `null` means no binding |
 
 Response `201`:
 
@@ -384,9 +545,19 @@ Response `201`:
 {
   "id": "grant_…", "deviceId": "dev_…", "deviceName": "Workstation",
   "granteeEmail": "friend@example.com", "label": "chat only",
-  "allowedEvents": ["chat.*"], "createdAt": "2026-01-01T00:00:00Z"
+  "allowedEvents": ["chat.*"], "createdAt": "2026-01-01T00:00:00Z",
+  "expiresAt": null, "workload": null, "audience": null
 }
 ```
+
+`expiresAt`, `workload`, and `audience` are nullable. A `null` value is the
+pre-v5 behaviour: the grant never expires and is usable from any connection of
+the grantee. When a binding is set, the requesting workload must equal it. A
+device connection is identified by its `deviceId`; a browser client by
+`user:<userId>`. An expired grant is rejected with the WebSocket error code
+`grant_expired`, and a binding mismatch with `grant_audience_mismatch`; neither
+is reported as a generic `forbidden`. If both `workload` and `audience` are set
+they must be equal, because one requester cannot match two different values.
 
 `allowedEvents` is required: omitting it (or sending `null`) is a `400`, so a
 client cannot create a full-access share by forgetting the field. Patterns: `*`,
@@ -396,7 +567,7 @@ Errors:
 
 | Status | When |
 | --- | --- |
-| 400 | Invalid email, self-grant, missing/empty `allowedEvents`, more than 20 patterns, or an invalid pattern |
+| 400 | Invalid email, self-grant, missing/empty `allowedEvents`, more than 20 patterns, an invalid pattern, a past `expiresAt`, an over-long or malformed binding, or `workload` and `audience` that differ |
 | 404 | Unknown device, a device that is not yours, or no account with that email |
 | 409 | An active grant already exists for this device and grantee |
 | 429 | Over this account's per-minute budget |
@@ -416,10 +587,12 @@ Response `200`:
 { "owned": [ … ], "received": [ … ] }
 ```
 
-Both lists carry `id`, `deviceId`, `deviceName`, `label`, `allowedEvents`, and
-`createdAt`. Owned grants also carry `granteeEmail`; received grants do not
-include the owner's email. `label` is nullable. Received grants are filtered to
-non-revoked devices, matching `GET /devices/shared`.
+Both lists carry `id`, `deviceId`, `deviceName`, `label`, `allowedEvents`,
+`createdAt`, `expiresAt`, `workload`, and `audience`. Owned grants also carry
+`granteeEmail`; received grants do not include the owner's email. `label`,
+`expiresAt`, `workload`, and `audience` are nullable; `expiresAt` is `null` for
+a grant that never expires. Received grants are filtered to non-revoked devices,
+matching `GET /devices/shared`.
 
 ### `DELETE /grants/{id}`
 

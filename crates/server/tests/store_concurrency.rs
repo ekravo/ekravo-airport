@@ -12,9 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use airport_server::db;
+use airport_server::owner::OwnerIdentity;
 use airport_server::store::{
-    self, CreateDeviceOutcome, CreateUserOutcome, DeviceRow, InsertOutcome, NewMessage, StoreError,
+    self, CreateDeviceOutcome, CreateUserOutcome, DeviceRow, InsertOutcome, NewMessage,
+    RetentionCounters, RotateKeyOutcome, StoreError,
 };
+use base64::Engine;
 
 struct TempDatabase {
     directory: PathBuf,
@@ -61,6 +64,7 @@ async fn closed_registration_admits_exactly_one_account_under_race() {
                 &format!("race-{index}@example.com"),
                 "hash",
                 None,
+                &OwnerIdentity::user(format!("usr_race_{index}")),
                 false,
             )
             .await
@@ -91,9 +95,16 @@ async fn closed_registration_admits_exactly_one_account_under_race() {
 async fn device_pairing_cap_holds_under_concurrent_exchanges() {
     let pool = db::connect("sqlite::memory:", 1).await.expect("database");
     db::migrate(&pool).await.expect("schema");
-    store::create_user(&pool, "usr_cap", "cap@example.com", "hash", None)
-        .await
-        .expect("user");
+    store::create_user(
+        &pool,
+        "usr_cap",
+        "cap@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_cap"),
+    )
+    .await
+    .expect("user");
 
     let barrier = Arc::new(tokio::sync::Barrier::new(9));
     let mut tasks = Vec::new();
@@ -108,6 +119,8 @@ async fn device_pairing_cap_holds_under_concurrent_exchanges() {
                 &DeviceRow {
                     id: id.clone(),
                     user_id: "usr_cap".to_string(),
+                    owner_subject: "usr_cap".to_string(),
+                    owner_kind: "user".to_string(),
                     name: format!("Device {index}"),
                     platform: None,
                     public_key: None,
@@ -151,14 +164,23 @@ async fn concurrent_inserts_and_acks_do_not_lose_messages_to_busy_snapshot() {
     let pool = db::connect(&database.url, 8).await.expect("database");
     db::migrate(&pool).await.expect("schema");
 
-    store::create_user(&pool, "usr_concurrency", "c@example.com", "hash", None)
-        .await
-        .expect("user");
+    store::create_user(
+        &pool,
+        "usr_concurrency",
+        "c@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_concurrency"),
+    )
+    .await
+    .expect("user");
     store::create_device(
         &pool,
         &DeviceRow {
             id: "dev_concurrency".to_string(),
             user_id: "usr_concurrency".to_string(),
+            owner_subject: "usr_concurrency".to_string(),
+            owner_kind: "user".to_string(),
             name: "Concurrent device".to_string(),
             platform: Some("test".to_string()),
             public_key: None,
@@ -272,6 +294,7 @@ async fn seed_device(pool: &sqlx::SqlitePool, user_id: &str, device_id: &str) {
         &format!("{user_id}@example.com"),
         "hash",
         None,
+        &OwnerIdentity::user(user_id),
     )
     .await
     .expect("user");
@@ -280,6 +303,8 @@ async fn seed_device(pool: &sqlx::SqlitePool, user_id: &str, device_id: &str) {
         &DeviceRow {
             id: device_id.to_string(),
             user_id: user_id.to_string(),
+            owner_subject: user_id.to_string(),
+            owner_kind: "user".to_string(),
             name: "Mailbox device".to_string(),
             platform: Some("test".to_string()),
             public_key: None,
@@ -440,7 +465,9 @@ async fn cleanup_deletes_in_batches_and_keeps_accepting_inserts() {
         .await
     });
 
-    store::cleanup(&pool, 60).await.expect("cleanup");
+    store::cleanup(&pool, 60, &RetentionCounters::new())
+        .await
+        .expect("cleanup");
     let outcome = inserter
         .await
         .expect("insert task")
@@ -459,6 +486,287 @@ async fn cleanup_deletes_in_batches_and_keeps_accepting_inserts() {
         .await
         .expect("message count");
     assert_eq!(total, 1, "only the concurrent insert survives");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn cleanup_dead_letters_unacked_rows_and_deletes_acked_ones() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_dl", "dev_dl").await;
+
+    for id in ["unacked-a", "unacked-b", "acked", "fresh"] {
+        let msg_id = format!("msg-{id}");
+        store::insert_message(
+            &pool,
+            NewMessage {
+                id,
+                target_device_id: "dev_dl",
+                sender_key: "user:usr_dl",
+                sender_user_id: "usr_dl",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: &msg_id,
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100,
+            },
+        )
+        .await
+        .expect("insert message");
+    }
+
+    // Three rows are older than the 60 second retention window; the fourth
+    // arrives now and must survive. One of the old rows was acknowledged, so it
+    // is simply deleted instead of preserved.
+    sqlx::query(
+        "UPDATE messages SET created_at = 1 WHERE id IN ('unacked-a', 'unacked-b', 'acked')",
+    )
+    .execute(&pool)
+    .await
+    .expect("age the rows");
+    sqlx::query("UPDATE messages SET acked_at = 2 WHERE id = 'acked'")
+        .execute(&pool)
+        .await
+        .expect("ack one row");
+
+    let counters = RetentionCounters::new();
+    assert_eq!(counters.dead_letters(), 0, "the counter starts at zero");
+
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+
+    let preserved: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT id, target_device_id, payload, reason, dropped_at
+         FROM dead_letter ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("dead letters");
+    assert_eq!(
+        preserved
+            .iter()
+            .map(|(id, device, payload, reason, dropped_at)| (
+                id.as_str(),
+                device.as_str(),
+                payload.as_str(),
+                reason.as_str(),
+                *dropped_at > 0
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "unacked-a",
+                "dev_dl",
+                "payload",
+                store::DEAD_LETTER_RETENTION_UNACKED,
+                true
+            ),
+            (
+                "unacked-b",
+                "dev_dl",
+                "payload",
+                store::DEAD_LETTER_RETENTION_UNACKED,
+                true
+            ),
+        ],
+        "only the unacked rows are preserved, with their original row and provenance"
+    );
+
+    let remaining: Vec<String> = sqlx::query_scalar("SELECT id FROM messages ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .expect("messages");
+    assert_eq!(
+        remaining,
+        vec!["fresh".to_string()],
+        "the acked row is deleted and the unacked rows leave the mailbox"
+    );
+
+    assert_eq!(
+        counters.dead_letters(),
+        2,
+        "the in-process counter tracks every preserved message"
+    );
+
+    // A second sweep must not re-preserve or re-count anything.
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+    assert_eq!(
+        counters.dead_letters(),
+        2,
+        "an idle sweep leaves the counter alone"
+    );
+    let dead_letters: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter")
+        .fetch_one(&pool)
+        .await
+        .expect("dead letter count");
+    assert_eq!(dead_letters, 2, "the dead-letter rows are not duplicated");
+
+    pool.close().await;
+}
+
+/// A backlog larger than one batch must preserve every unacked row, including
+/// the ones the first `DELETE` batch happens to pick.
+#[tokio::test]
+async fn cleanup_preserves_unacked_rows_across_batch_boundaries() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_dl_batch", "dev_dl_batch").await;
+
+    let stale = 1_100;
+    for index in 0..stale {
+        let id = format!("row-{index:04}");
+        let msg_id = format!("msg-{index:04}");
+        store::insert_message(
+            &pool,
+            NewMessage {
+                id: &id,
+                target_device_id: "dev_dl_batch",
+                sender_key: "user:usr_dl_batch",
+                sender_user_id: "usr_dl_batch",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: &msg_id,
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100_000,
+            },
+        )
+        .await
+        .expect("insert stale row");
+    }
+    sqlx::query("UPDATE messages SET created_at = 1")
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+
+    let counters = RetentionCounters::new();
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .expect("message count");
+    assert_eq!(left, 0, "every stale row leaves the mailbox");
+
+    let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter")
+        .fetch_one(&pool)
+        .await
+        .expect("dead letter count");
+    assert_eq!(
+        preserved, stale,
+        "no unacked row is deleted before it is preserved"
+    );
+    assert_eq!(counters.dead_letters(), stale as u64);
+
+    pool.close().await;
+}
+
+/// A mixed acked/unacked backlog larger than one batch: the copy and the delete
+/// must cover exactly the same window, so no unacked row is counted twice and a
+/// batch that copies more than it deletes still continues the sweep.
+#[tokio::test]
+async fn cleanup_mixed_backlog_moves_each_unacked_row_once() {
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 4).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+    seed_device(&pool, "usr_mixed", "dev_mixed").await;
+
+    // Alternate acked and unacked rows by id so the delete window and the
+    // unacked-only copy window diverge unless they are the same set.
+    let stale = 1_100;
+    let mut unacked = 0;
+    for index in 0..stale {
+        let id = format!("mixed-{index:04}");
+        let msg_id = format!("mixed-msg-{index:04}");
+        store::insert_message(
+            &pool,
+            NewMessage {
+                id: &id,
+                target_device_id: "dev_mixed",
+                sender_key: "user:usr_mixed",
+                sender_user_id: "usr_mixed",
+                sender_device_id: None,
+                sender_connection_id: None,
+                sender_public_key: None,
+                msg_id: &msg_id,
+                event: "chat.send",
+                content_type: "text",
+                payload: "payload",
+                enc: None,
+                reply_to: None,
+                expires_at: None,
+                queue_limit: 100_000,
+            },
+        )
+        .await
+        .expect("insert stale row");
+        if index % 2 == 0 {
+            unacked += 1;
+        }
+    }
+    sqlx::query("UPDATE messages SET created_at = 1")
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+    sqlx::query("UPDATE messages SET acked_at = 2 WHERE CAST(substr(id, 7) AS INTEGER) % 2 = 1")
+        .execute(&pool)
+        .await
+        .expect("ack the odd rows");
+
+    let counters = RetentionCounters::new();
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .expect("message count");
+    assert_eq!(left, 0, "one sweep drains a mixed backlog completely");
+
+    let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter")
+        .fetch_one(&pool)
+        .await
+        .expect("dead letter count");
+    assert_eq!(
+        preserved, unacked,
+        "exactly the unacked rows are preserved, once each"
+    );
+    assert_eq!(
+        counters.dead_letters(),
+        preserved as u64,
+        "the exported counter must equal the dead-letter table"
+    );
+
+    let acked_preserved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter WHERE acked_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("acked dead letters");
+    assert_eq!(
+        acked_preserved, 0,
+        "an acknowledged row is deleted, not preserved"
+    );
+
+    // An idle sweep changes neither the table nor the counter.
+    store::cleanup(&pool, 60, &counters).await.expect("cleanup");
+    assert_eq!(counters.dead_letters(), preserved as u64);
+    let preserved_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letter")
+        .fetch_one(&pool)
+        .await
+        .expect("dead letter count");
+    assert_eq!(preserved_after, preserved);
 
     pool.close().await;
 }
@@ -525,17 +833,33 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
     let pool = db::connect(&database.url, 4).await.expect("database");
     db::migrate(&pool).await.expect("schema");
 
-    store::create_user(&pool, "usr_owner", "owner@example.com", "hash", None)
-        .await
-        .expect("owner");
-    store::create_user(&pool, "usr_grantee", "grantee@example.com", "hash", None)
-        .await
-        .expect("grantee");
+    store::create_user(
+        &pool,
+        "usr_owner",
+        "owner@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_owner"),
+    )
+    .await
+    .expect("owner");
+    store::create_user(
+        &pool,
+        "usr_grantee",
+        "grantee@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_grantee"),
+    )
+    .await
+    .expect("grantee");
     store::create_device(
         &pool,
         &DeviceRow {
             id: "dev_shared".to_string(),
             user_id: "usr_owner".to_string(),
+            owner_subject: "usr_owner".to_string(),
+            owner_kind: "user".to_string(),
             name: "Shared".to_string(),
             platform: Some("test".to_string()),
             public_key: None,
@@ -554,10 +878,14 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
         device_id: "dev_shared".to_string(),
         owner_user_id: "usr_owner".to_string(),
         grantee_user_id: "usr_grantee".to_string(),
+        owner_subject: "usr_owner".to_string(),
         label: None,
         allowed_events: r#"["*"]"#.to_string(),
         created_at,
         revoked_at: None,
+        expires_at: None,
+        workload: None,
+        audience: None,
     };
 
     store::create_grant(&pool, &grant("grant_first", 1))
@@ -638,6 +966,105 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
         1,
         "a no-op revoke must not delete mail queued under the newer grant"
     );
+
+    pool.close().await;
+}
+
+/// Two rotations that both read the same key must not both win. The
+/// compare-and-swap on `public_key` inside `BEGIN IMMEDIATE` lets exactly one
+/// writer replace it; every other caller sees the winner's key and conflicts
+/// instead of overwriting it. The device id is unchanged, so nothing keyed to it
+/// is orphaned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_key_rotations_replace_the_key_exactly_once() {
+    use airport_server::crypto::public_key_fingerprint;
+
+    let database = TempDatabase::new();
+    let pool = db::connect(&database.url, 8).await.expect("database");
+    db::migrate(&pool).await.expect("schema");
+
+    store::create_user(
+        &pool,
+        "usr_rotate",
+        "rotate@example.com",
+        "hash",
+        None,
+        &OwnerIdentity::user("usr_rotate"),
+    )
+    .await
+    .expect("user");
+    let old_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let new_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    store::create_device(
+        &pool,
+        &DeviceRow {
+            id: "dev_rotate".to_string(),
+            user_id: "usr_rotate".to_string(),
+            owner_subject: "usr_rotate".to_string(),
+            owner_kind: "user".to_string(),
+            name: "Rotating device".to_string(),
+            platform: Some("test".to_string()),
+            public_key: Some(old_key.clone()),
+            credential_hash: "hash".to_string(),
+            credential_prefix: "prefix".to_string(),
+            created_at: 1,
+            last_seen_at: None,
+            revoked_at: None,
+        },
+    )
+    .await
+    .expect("device");
+
+    let expected = public_key_fingerprint(&old_key);
+    let barrier = Arc::new(tokio::sync::Barrier::new(9));
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let pool = pool.clone();
+        let barrier = Arc::clone(&barrier);
+        let new_key = new_key.clone();
+        let expected = expected.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store::rotate_device_key(
+                &pool,
+                "usr_rotate",
+                "dev_rotate",
+                &new_key,
+                Some(&expected),
+                None,
+                &format!("aud_race_{index}"),
+            )
+            .await
+            .expect("rotation")
+        }));
+    }
+    barrier.wait().await;
+
+    let mut rotated = 0;
+    let mut conflicts = 0;
+    for task in tasks {
+        match task.await.expect("rotation task") {
+            RotateKeyOutcome::Rotated(_) => rotated += 1,
+            RotateKeyOutcome::Conflict => conflicts += 1,
+            RotateKeyOutcome::NotFound => panic!("the device must still exist"),
+        }
+    }
+    assert_eq!(rotated, 1, "exactly one rotation may win");
+    assert_eq!(conflicts, 7, "every stale caller must be told it lost");
+
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT public_key FROM devices WHERE id = 'dev_rotate'")
+            .fetch_one(&pool)
+            .await
+            .expect("stored key");
+    assert_eq!(stored.as_deref(), Some(new_key.as_str()));
+
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE device_id = 'dev_rotate'")
+            .fetch_one(&pool)
+            .await
+            .expect("audit rows");
+    assert_eq!(events, 1, "a losing rotation must not write an audit row");
 
     pool.close().await;
 }

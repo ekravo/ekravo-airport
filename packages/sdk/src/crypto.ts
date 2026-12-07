@@ -170,6 +170,30 @@ export function open(
   return gcm(key, nonce, associatedData(msgId, event)).decrypt(fromBase64(payload));
 }
 
+/**
+ * Fingerprint of a long-term public key: `SHA-256(publicKey)` over the base64
+ * string exactly as it appears on the wire, lowercase hex, grouped in fours.
+ *
+ * The Rust server and the device CLI derive the same value, which is what makes
+ * an out-of-band comparison meaningful. See `docs/security.md`.
+ */
+export function publicKeyFingerprint(publicKey: string): string {
+  const hex = Array.from(sha256(encoder.encode(publicKey)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  return (hex.match(/.{1,4}/g) ?? []).join(" ");
+}
+
+/**
+ * Compare two fingerprints, ignoring case and whitespace. A pin may have been
+ * stored by an older client or typed in by a human.
+ */
+export function fingerprintsMatch(left: string, right: string): boolean {
+  const normalise = (value: string) => value.replace(/\s+/g, "").toLowerCase();
+  const normalised = normalise(left);
+  return normalised.length > 0 && normalised === normalise(right);
+}
+
 /** Decode plaintext bytes that the application sent as text or JSON. */
 export function bytesToText(bytes: Uint8Array): string {
   return decoder.decode(bytes);

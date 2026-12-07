@@ -1,6 +1,10 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::http::StatusCode;
 use sqlx::SqlitePool;
 
 use crate::error::{is_unique_violation, ApiError};
+use crate::owner::{OwnerIdentity, OwnerKind};
 use crate::util::now_secs;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -14,6 +18,19 @@ pub struct UserRow {
     /// Incremented by `logout`. Every access token carries the value it was
     /// issued with, so a bump invalidates all of them at once.
     pub token_epoch: i64,
+    /// The Ekravo owner this account acts for. Opaque; see [`crate::owner`].
+    pub owner_subject: String,
+    /// `user`, `tenant`, or `service`.
+    pub owner_kind: String,
+}
+
+impl UserRow {
+    pub fn owner_identity(&self) -> OwnerIdentity {
+        OwnerIdentity::new(
+            self.owner_subject.clone(),
+            OwnerKind::from_db(&self.owner_kind),
+        )
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -31,6 +48,10 @@ pub struct RefreshRow {
 pub struct DeviceRow {
     pub id: String,
     pub user_id: String,
+    /// Inherited from the owning account at pairing time.
+    pub owner_subject: String,
+    /// Inherited from the owning account at pairing time.
+    pub owner_kind: String,
     pub name: String,
     pub platform: Option<String>,
     pub public_key: Option<String>,
@@ -39,6 +60,15 @@ pub struct DeviceRow {
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
     pub revoked_at: Option<i64>,
+}
+
+impl DeviceRow {
+    pub fn owner_identity(&self) -> OwnerIdentity {
+        OwnerIdentity::new(
+            self.owner_subject.clone(),
+            OwnerKind::from_db(&self.owner_kind),
+        )
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -55,6 +85,10 @@ pub struct TicketRow {
     pub device_id: Option<String>,
     pub kind: String,
     pub expires_at: i64,
+    /// Whether the admin capability was presented when the ticket was minted.
+    /// Carries a service caller's cross-owner scope across the WebSocket
+    /// upgrade, which cannot carry the capability header itself.
+    pub admin: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -63,10 +97,52 @@ pub struct GrantRow {
     pub device_id: String,
     pub owner_user_id: String,
     pub grantee_user_id: String,
+    /// The owner subject of the device the grant is bound to. A grant never
+    /// crosses owners: the grantee is in the same scope.
+    pub owner_subject: String,
     pub label: Option<String>,
     pub allowed_events: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// Unix seconds. `None` means the grant never expires.
+    pub expires_at: Option<i64>,
+    /// Optional workload label the grant is bound to. `None` means no binding.
+    pub workload: Option<String>,
+    /// Optional audience identifier the requester must match. `None` means no
+    /// binding.
+    pub audience: Option<String>,
+}
+
+impl GrantRow {
+    /// Whether the grant's deadline has passed at `now`.
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+
+    /// Whether a request from `workload` satisfies the grant's bindings.
+    ///
+    /// Every non-`NULL` binding must match, so a grant that names both a
+    /// workload and an audience is only usable when they agree with the
+    /// requester. `None` bindings never restrict.
+    pub fn audience_matches(&self, workload: Option<&str>) -> bool {
+        let matches = |expected: Option<&str>| match expected {
+            None => true,
+            Some(expected) => workload == Some(expected),
+        };
+        matches(self.workload.as_deref()) && matches(self.audience.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AuditEventRow {
+    pub id: String,
+    pub user_id: String,
+    pub device_id: Option<String>,
+    pub event: String,
+    pub actor_device_id: Option<String>,
+    pub old_fingerprint: Option<String>,
+    pub new_fingerprint: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -97,6 +173,12 @@ pub enum StoreError {
     MailboxFull,
     #[error("device is not available for a grant")]
     DeviceUnavailable,
+    #[error("the grant has expired")]
+    GrantExpired,
+    #[error("the grant is bound to a different workload")]
+    GrantAudienceMismatch,
+    #[error("the resource belongs to a different owner")]
+    OwnerMismatch,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }
@@ -106,6 +188,17 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::DeviceUnavailable => ApiError::not_found("device not found"),
             StoreError::MailboxFull => ApiError::internal("the request could not be completed"),
+            StoreError::GrantExpired => {
+                ApiError::new(StatusCode::GONE, "grant_expired", "the grant has expired")
+            }
+            StoreError::GrantAudienceMismatch => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "grant_audience_mismatch",
+                "the grant is bound to a different workload",
+            ),
+            StoreError::OwnerMismatch => {
+                ApiError::owner_mismatch("the resource belongs to a different owner")
+            }
             StoreError::Sqlx(error) => error.into(),
         }
     }
@@ -119,15 +212,20 @@ pub async fn create_user(
     email: &str,
     password_hash: &str,
     display_name: Option<&str>,
+    owner: &OwnerIdentity,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO users (id, email, password_hash, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users
+         (id, email, password_hash, display_name, created_at, owner_subject, owner_kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(email)
     .bind(password_hash)
     .bind(display_name)
     .bind(now_secs())
+    .bind(owner.as_str())
+    .bind(owner.kind.as_str())
     .execute(pool)
     .await
     .map(|_| ())
@@ -145,12 +243,14 @@ pub enum CreateUserOutcome {
 /// count and inserting in separate statements lets several simultaneous
 /// requests all observe an empty users table and all create an account on a
 /// closed instance. `BEGIN IMMEDIATE` serializes the check with the insert.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_user_guarded(
     pool: &SqlitePool,
     id: &str,
     email: &str,
     password_hash: &str,
     display_name: Option<&str>,
+    owner: &OwnerIdentity,
     allow_registration: bool,
 ) -> Result<CreateUserOutcome, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -165,13 +265,17 @@ pub async fn create_user_guarded(
     }
 
     if let Err(error) = sqlx::query(
-        "INSERT INTO users (id, email, password_hash, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users
+         (id, email, password_hash, display_name, created_at, owner_subject, owner_kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(email)
     .bind(password_hash)
     .bind(display_name)
     .bind(now_secs())
+    .bind(owner.as_str())
+    .bind(owner.kind.as_str())
     .execute(&mut *tx)
     .await
     {
@@ -439,11 +543,14 @@ pub async fn release_pairing_code(
 pub async fn create_device(pool: &SqlitePool, device: &DeviceRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO devices
-         (id, user_id, name, platform, public_key, credential_hash, credential_prefix, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, user_id, owner_subject, owner_kind, name, platform, public_key,
+          credential_hash, credential_prefix, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&device.id)
     .bind(&device.user_id)
+    .bind(&device.owner_subject)
+    .bind(&device.owner_kind)
     .bind(&device.name)
     .bind(&device.platform)
     .bind(&device.public_key)
@@ -481,11 +588,14 @@ pub async fn create_device_guarded(
 
     if let Err(error) = sqlx::query(
         "INSERT INTO devices
-         (id, user_id, name, platform, public_key, credential_hash, credential_prefix, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, user_id, owner_subject, owner_kind, name, platform, public_key,
+          credential_hash, credential_prefix, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&device.id)
     .bind(&device.user_id)
+    .bind(&device.owner_subject)
+    .bind(&device.owner_kind)
     .bind(&device.name)
     .bind(&device.platform)
     .bind(&device.public_key)
@@ -517,6 +627,17 @@ pub async fn devices_for_user(
         "SELECT * FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at",
     )
     .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Every active device on the instance, for an admin listing. Only a caller
+/// that presented the admin capability may reach this; the owner is included in
+/// the response so the operator can tell whose device is whose.
+pub async fn devices_all(pool: &SqlitePool) -> Result<Vec<DeviceRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeviceRow>(
+        "SELECT * FROM devices WHERE revoked_at IS NULL ORDER BY owner_subject, created_at",
+    )
     .fetch_all(pool)
     .await
 }
@@ -615,6 +736,139 @@ pub async fn rotate_device_credential(
     Ok(true)
 }
 
+/// Result of a conditional device-key update.
+pub enum RotateKeyOutcome {
+    /// The key and its audit row were written in one transaction.
+    Rotated(AuditEventRow),
+    /// The device does not exist, is revoked, or belongs to another account.
+    NotFound,
+    /// The caller's `expected_fingerprint` no longer describes the stored key.
+    Conflict,
+}
+
+/// Replace a device's long-term public key without changing its `deviceId`.
+///
+/// Grants and queued mailbox rows reference `devices.id`, so leaving the id
+/// alone is what keeps them attached; there is nothing to migrate. The write is
+/// a compare-and-swap on `public_key`: the caller names the key it is replacing
+/// (by fingerprint) and the `UPDATE` only matches while that key is still the
+/// stored one. `BEGIN IMMEDIATE` serializes writers, so two rotations cannot
+/// both observe the old key and then overwrite each other; the loser sees the
+/// winner's key and returns [`RotateKeyOutcome::Conflict`].
+///
+/// The audit row is inserted in the same transaction, so a rotation can never be
+/// committed without its record. `user_id` is the account that owns the device;
+/// `actor_device_id` is set when the request was authenticated with the device's
+/// own credential rather than the owner's access token.
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_device_key(
+    pool: &SqlitePool,
+    owner_user_id: &str,
+    device_id: &str,
+    new_public_key: &str,
+    expected_fingerprint: Option<&str>,
+    actor_device_id: Option<&str>,
+    audit_id: &str,
+) -> Result<RotateKeyOutcome, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let current_key: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT public_key FROM devices
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .bind(owner_user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(current_key) = current_key else {
+        tx.rollback().await?;
+        return Ok(RotateKeyOutcome::NotFound);
+    };
+
+    // A device that was paired without a key has no fingerprint to name, so the
+    // only accepted precondition is the absence of one. Every other case must
+    // name the fingerprint the caller last saw.
+    let expected_matches = match (current_key.as_deref(), expected_fingerprint) {
+        (None, None) => true,
+        (Some(current), Some(expected)) => crate::crypto::fingerprints_match(
+            &crate::crypto::public_key_fingerprint(current),
+            expected,
+        ),
+        _ => false,
+    };
+    if !expected_matches {
+        tx.rollback().await?;
+        return Ok(RotateKeyOutcome::Conflict);
+    }
+
+    let old_fingerprint = current_key
+        .as_deref()
+        .map(crate::crypto::public_key_fingerprint);
+    let new_fingerprint = crate::crypto::public_key_fingerprint(new_public_key);
+
+    // `IS ?` rather than `= ?` so the same statement handles a device whose
+    // previous key was NULL. This is the compare-and-swap: only the writer that
+    // still sees the key it read may update the row.
+    let result = sqlx::query(
+        "UPDATE devices SET public_key = ?
+         WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND public_key IS ?",
+    )
+    .bind(new_public_key)
+    .bind(device_id)
+    .bind(owner_user_id)
+    .bind(current_key.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(RotateKeyOutcome::Conflict);
+    }
+
+    let event = AuditEventRow {
+        id: audit_id.to_string(),
+        user_id: owner_user_id.to_string(),
+        device_id: Some(device_id.to_string()),
+        event: "device.key_rotated".to_string(),
+        actor_device_id: actor_device_id.map(str::to_string),
+        old_fingerprint,
+        new_fingerprint: Some(new_fingerprint),
+        created_at: now_secs(),
+    };
+    sqlx::query(
+        "INSERT INTO audit_events
+         (id, user_id, device_id, event, actor_device_id, old_fingerprint,
+          new_fingerprint, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&event.id)
+    .bind(&event.user_id)
+    .bind(&event.device_id)
+    .bind(&event.event)
+    .bind(&event.actor_device_id)
+    .bind(&event.old_fingerprint)
+    .bind(&event.new_fingerprint)
+    .bind(event.created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(RotateKeyOutcome::Rotated(event))
+}
+
+/// Audit trail for one device, oldest first. Used by tests and operators; the
+/// HTTP API does not expose it yet.
+pub async fn audit_events_for_device(
+    pool: &SqlitePool,
+    device_id: &str,
+) -> Result<Vec<AuditEventRow>, sqlx::Error> {
+    sqlx::query_as::<_, AuditEventRow>(
+        "SELECT * FROM audit_events WHERE device_id = ? ORDER BY created_at, id",
+    )
+    .bind(device_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn touch_device(pool: &SqlitePool, device_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE devices SET last_seen_at = ? WHERE id = ?")
         .bind(now_secs())
@@ -626,6 +880,7 @@ pub async fn touch_device(pool: &SqlitePool, device_id: &str) -> Result<(), sqlx
 
 // --- Tickets ----------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_ticket(
     pool: &SqlitePool,
     id: &str,
@@ -634,10 +889,12 @@ pub async fn create_ticket(
     device_id: Option<&str>,
     kind: &str,
     expires_at: i64,
+    admin: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO tickets (id, ticket_hash, user_id, device_id, kind, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tickets
+         (id, ticket_hash, user_id, device_id, kind, expires_at, created_at, admin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id)
     .bind(ticket_hash)
@@ -646,6 +903,7 @@ pub async fn create_ticket(
     .bind(kind)
     .bind(expires_at)
     .bind(now_secs())
+    .bind(i64::from(admin))
     .execute(pool)
     .await
     .map(|_| ())
@@ -658,7 +916,7 @@ pub async fn consume_ticket(
     sqlx::query_as::<_, TicketRow>(
         "UPDATE tickets SET consumed_at = ?
          WHERE ticket_hash = ? AND consumed_at IS NULL AND expires_at > ?
-         RETURNING id, user_id, device_id, kind, expires_at",
+         RETURNING id, user_id, device_id, kind, expires_at, admin",
     )
     .bind(now_secs())
     .bind(ticket_hash)
@@ -675,31 +933,40 @@ pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), Sto
     // can commit between that read and this INSERT and leave an active grant on
     // a revoked device.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let revoked: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?")
+    // The route authorized the caller against the device's owner scope. The
+    // write re-reads the device so a concurrent `revoke_device` cannot commit
+    // between that check and this INSERT, and binds the grant to the owner the
+    // device actually has rather than to whatever the caller claimed.
+    let device_owner: Option<(Option<i64>, String)> =
+        sqlx::query_as("SELECT revoked_at, owner_subject FROM devices WHERE id = ?")
             .bind(&grant.device_id)
-            .bind(&grant.owner_user_id)
             .fetch_optional(&mut *tx)
             .await?;
-    match revoked {
-        Some(None) => {}
-        Some(Some(_)) | None => {
-            tx.rollback().await?;
-            return Err(StoreError::DeviceUnavailable);
-        }
+    let Some((revoked_at, owner_subject)) = device_owner else {
+        tx.rollback().await?;
+        return Err(StoreError::DeviceUnavailable);
+    };
+    if revoked_at.is_some() {
+        tx.rollback().await?;
+        return Err(StoreError::DeviceUnavailable);
     }
     sqlx::query(
         "INSERT INTO grants
-         (id, device_id, owner_user_id, grantee_user_id, label, allowed_events, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (id, device_id, owner_user_id, grantee_user_id, owner_subject, label,
+          allowed_events, created_at, expires_at, workload, audience)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&grant.id)
     .bind(&grant.device_id)
     .bind(&grant.owner_user_id)
     .bind(&grant.grantee_user_id)
+    .bind(&owner_subject)
     .bind(&grant.label)
     .bind(&grant.allowed_events)
     .bind(grant.created_at)
+    .bind(grant.expires_at)
+    .bind(&grant.workload)
+    .bind(&grant.audience)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -737,19 +1004,41 @@ pub async fn grant_by_id(pool: &SqlitePool, id: &str) -> Result<Option<GrantRow>
         .await
 }
 
+/// Resolve the active grant for `(device, grantee)` and authorize the
+/// requesting workload.
+///
+/// A revoked grant is absent (`Ok(None)`), exactly as before. An expired or
+/// audience-bound grant is a distinct error instead of being folded into
+/// `None`: a caller must be able to tell "you never had access" from "your
+/// access ran out" or "this grant belongs to another workload", both for the
+/// client and for the operator log.
+///
+/// Expiry is checked first so an expired grant always reports `grant_expired`
+/// even when its audience also fails to match.
 pub async fn active_grant(
     pool: &SqlitePool,
     device_id: &str,
     grantee_user_id: &str,
-) -> Result<Option<GrantRow>, sqlx::Error> {
-    sqlx::query_as::<_, GrantRow>(
+    requester_workload: Option<&str>,
+) -> Result<Option<GrantRow>, StoreError> {
+    let grant = sqlx::query_as::<_, GrantRow>(
         "SELECT * FROM grants
          WHERE device_id = ? AND grantee_user_id = ? AND revoked_at IS NULL",
     )
     .bind(device_id)
     .bind(grantee_user_id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    let Some(grant) = grant else {
+        return Ok(None);
+    };
+    if grant.is_expired(now_secs()) {
+        return Err(StoreError::GrantExpired);
+    }
+    if !grant.audience_matches(requester_workload) {
+        return Err(StoreError::GrantAudienceMismatch);
+    }
+    Ok(Some(grant))
 }
 
 pub async fn revoke_grant(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
@@ -832,6 +1121,20 @@ pub async fn insert_message(
 ) -> Result<InsertOutcome, StoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
+    // The mailbox entry is bound to the target device's owner, read from the
+    // device row rather than from the sender's request. The route has already
+    // authorized the send against this same scope; doing it here as well means
+    // a row can never be stored under an owner the device does not have.
+    let owner_subject: Option<String> =
+        sqlx::query_scalar("SELECT owner_subject FROM devices WHERE id = ?")
+            .bind(new.target_device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(owner_subject) = owner_subject else {
+        tx.rollback().await?;
+        return Err(StoreError::DeviceUnavailable);
+    };
+
     if let Some(existing) = sqlx::query_as::<_, MessageRow>(
         "SELECT * FROM messages
          WHERE target_device_id = ? AND sender_key = ? AND msg_id = ?",
@@ -874,13 +1177,14 @@ pub async fn insert_message(
 
     if let Err(error) = sqlx::query(
         "INSERT INTO messages
-         (id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
-          sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
-          enc, reply_to, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, target_device_id, owner_subject, seq, sender_key, sender_user_id,
+          sender_device_id, sender_connection_id, sender_public_key, msg_id, event,
+          content_type, payload, enc, reply_to, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(new.id)
     .bind(new.target_device_id)
+    .bind(&owner_subject)
     .bind(seq)
     .bind(new.sender_key)
     .bind(new.sender_user_id)
@@ -971,6 +1275,18 @@ pub async fn pending_messages(
     .await
 }
 
+/// How many mailbox rows are still unacknowledged, across every device.
+///
+/// This is the `/metrics` queue depth. It is a table read rather than a
+/// maintained counter because the sweep, grant revocation, and message TTL all
+/// delete rows without going through the delivery path; a counter would drift.
+/// The partial index `messages_pending` covers exactly this predicate.
+pub async fn pending_message_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE acked_at IS NULL")
+        .fetch_one(pool)
+        .await
+}
+
 /// Like [`pending_messages`], but only rows newer than the caller's high-water
 /// mark. The acknowledgement path uses this so it never re-sends a row that is
 /// already in flight on the same socket.
@@ -1044,26 +1360,128 @@ pub async fn ack_message_by_msg_id(
 /// stalls every `BEGIN IMMEDIATE` mailbox insert behind it.
 const CLEANUP_BATCH: i64 = 500;
 
+/// `dead_letter.reason` for a message that fell out of retention while still
+/// unacknowledged. Stored verbatim so a later eviction policy can be told apart
+/// from this one.
+pub const DEAD_LETTER_RETENTION_UNACKED: &str = "retention_unacked";
+
+/// Copy the unacked rows a retention batch is about to drop.
+///
+/// The `id IN (SELECT ... ORDER BY id LIMIT ?)` window is exactly the one the
+/// `DELETE` below uses, and both run inside one transaction, so the copy and
+/// the delete always cover the same set: no row is copied twice and no row is
+/// deleted before it is preserved. `INSERT OR REPLACE` keeps a retried batch
+/// idempotent instead of aborting on the primary key.
+const DEAD_LETTER_BATCH: &str = r#"
+INSERT OR REPLACE INTO dead_letter (
+    id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
+    sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
+    enc, reply_to, created_at, expires_at, delivered_at, acked_at, dropped_at, reason
+)
+SELECT
+    id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
+    sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
+    enc, reply_to, created_at, expires_at, delivered_at, acked_at, ?, ?
+FROM messages
+WHERE acked_at IS NULL AND id IN (
+    SELECT id FROM messages WHERE created_at < ? ORDER BY id LIMIT ?
+)
+"#;
+
+/// Delete one retention batch. Acked and dead-lettered rows both go; unacked
+/// rows are copied by [`DEAD_LETTER_BATCH`] first, in the same transaction.
+const EXPIRE_BATCH: &str = r#"
+DELETE FROM messages WHERE id IN (
+    SELECT id FROM messages WHERE created_at < ? ORDER BY id LIMIT ?
+)
+"#;
+
+/// Process-wide retention counters, shared through [`crate::state::AppState`].
+///
+/// The dead-letter count is monotonic for the lifetime of the process, so
+/// `/metrics` and the cleanup `WARN` can report it even when nobody is watching
+/// the debug log. It is deliberately not persisted: the dead-letter table is
+/// the durable record, and the counter answers "is this happening right now".
+#[derive(Debug, Default)]
+pub struct RetentionCounters {
+    dead_letters: AtomicU64,
+}
+
+impl RetentionCounters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Messages moved from `messages` to `dead_letter` since start.
+    pub fn dead_letters(&self) -> u64 {
+        self.dead_letters.load(Ordering::Relaxed)
+    }
+
+    /// Record a committed batch and return the new total.
+    fn record_dead_letters(&self, count: u64) -> u64 {
+        self.dead_letters.fetch_add(count, Ordering::Relaxed) + count
+    }
+}
+
 /// Drop old rows that no longer serve delivery, idempotency, or revocation.
-pub async fn cleanup(pool: &SqlitePool, retention_secs: i64) -> Result<(), sqlx::Error> {
+///
+/// Unacked mail is never destroyed silently: any row past the retention cutoff
+/// that a device never acknowledged is copied into `dead_letter` first, then
+/// removed, and the shared [`RetentionCounters`] plus a `WARN` record how many
+/// were preserved.
+pub async fn cleanup(
+    pool: &SqlitePool,
+    retention_secs: i64,
+    counters: &RetentionCounters,
+) -> Result<(), sqlx::Error> {
     let cutoff = now_secs() - retention_secs;
+    let dropped_at = now_secs();
+    let mut dead_lettered = 0u64;
     loop {
-        let deleted = sqlx::query(
-            "DELETE FROM messages WHERE id IN (
-                 SELECT id FROM messages WHERE created_at < ? LIMIT ?
-             )",
-        )
-        .bind(cutoff)
-        .bind(CLEANUP_BATCH)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        tracing::debug!(rows_affected = deleted, "retention cleanup batch");
-        if deleted < CLEANUP_BATCH as u64 {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let moved = sqlx::query(DEAD_LETTER_BATCH)
+            .bind(dropped_at)
+            .bind(DEAD_LETTER_RETENTION_UNACKED)
+            .bind(cutoff)
+            .bind(CLEANUP_BATCH)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        let deleted = sqlx::query(EXPIRE_BATCH)
+            .bind(cutoff)
+            .bind(CLEANUP_BATCH)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        tx.commit().await?;
+
+        if moved > 0 {
+            // Counted after the commit: a rolled-back batch preserved nothing.
+            dead_lettered += moved;
+            counters.record_dead_letters(moved);
+        }
+        tracing::debug!(
+            rows_affected = deleted,
+            dead_lettered = moved,
+            "retention cleanup batch"
+        );
+        if deleted < CLEANUP_BATCH as u64 && moved < CLEANUP_BATCH as u64 {
             break;
         }
         // Let queued inserts take the write lock between batches.
         tokio::task::yield_now().await;
+    }
+    if dead_lettered > 0 {
+        tracing::warn!(
+            dead_lettered,
+            dead_letters_total = counters.dead_letters(),
+            retention_secs,
+            cutoff,
+            "unacked messages reached the retention cutoff and were moved to the dead-letter table"
+        );
     }
     sqlx::query("DELETE FROM pairing_codes WHERE expires_at < ?")
         .bind(now_secs() - 3600)

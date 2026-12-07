@@ -1,0 +1,60 @@
+name: publish-sdk
+
+# Publishing is CI-only. `npm publish` needs the NPM_TOKEN secret, and
+# `--provenance` needs the GitHub OIDC identity, so a workstation cannot produce
+# an attested tarball. Release by tagging the commit instead:
+#
+#   git tag sdk-v0.1.1 && git push origin sdk-v0.1.1
+#
+# See packages/sdk/README.md ("Releasing") for the full flow.
+on:
+  push:
+    tags: ["sdk-v*"]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Pack and validate with `npm publish --dry-run` instead of uploading
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  # Required for npm provenance: the attestation is signed against the
+  # workflow's OIDC token.
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish @ekravo/airport-sdk
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/sdk
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/sdk/package-lock.json
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      # A tag that disagrees with package.json would publish the wrong version
+      # under the right name, which cannot be undone. Fail before building.
+      - name: Tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/sdk-v')
+        run: |
+          tag="${GITHUB_REF_NAME#sdk-v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag sdk-v$tag does not match packages/sdk/package.json version $version"
+            exit 1
+          fi
+      - run: npm run build
+      - run: npm test
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm publish --provenance --access public \
+            ${{ (github.event_name == 'workflow_dispatch' && inputs.dry-run) && '--dry-run' || '' }}

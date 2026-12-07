@@ -47,6 +47,14 @@ pub enum ErrorCode {
     Conflict,
     /// A group of messages arrived faster than the connection may send.
     SlowDown,
+    /// The grant that authorizes this delivery has passed its deadline.
+    GrantExpired,
+    /// The grant exists but is bound to a different workload/audience.
+    GrantAudienceMismatch,
+    /// The resource belongs to another owner. Distinct from `forbidden` and
+    /// `not_found` so a caller can tell a scope violation from a missing
+    /// resource.
+    OwnerMismatch,
     /// The server failed to process the frame.
     Internal,
 }
@@ -65,6 +73,9 @@ impl std::fmt::Display for ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::Conflict => "conflict",
             ErrorCode::SlowDown => "slow_down",
+            ErrorCode::GrantExpired => "grant_expired",
+            ErrorCode::GrantAudienceMismatch => "grant_audience_mismatch",
+            ErrorCode::OwnerMismatch => "owner_mismatch",
             ErrorCode::Internal => "internal",
         };
         f.write_str(text)

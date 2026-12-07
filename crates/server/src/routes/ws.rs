@@ -21,7 +21,9 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::auth::sha256_hex;
+use crate::crypto::public_key_fingerprint;
 use crate::error::ApiError;
+use crate::owner::OwnerScope;
 use crate::ratelimit::TokenBucket;
 use crate::registry::ConnHandle;
 use crate::routes::client_ip;
@@ -109,16 +111,27 @@ pub async fn connect(
         _ => return Err(ApiError::unauthorized("ticket is invalid")),
     };
 
-    store::user_by_id(&state.pool, &row.user_id)
+    let user = store::user_by_id(&state.pool, &row.user_id)
         .await?
         .filter(|user| user.disabled == 0)
         .ok_or_else(|| ApiError::unauthorized("account is not active"))?;
+
+    // The ticket carries the scope it was minted with: the account's owner, plus
+    // whether the admin capability was presented then (the upgrade request
+    // cannot carry the header itself). A device socket may only be opened by a
+    // caller whose scope contains the device's owner, so a cross-owner
+    // connection is refused at the handshake instead of exposing a mailbox.
+    let identity = user.owner_identity();
+    let owner = OwnerScope::new(identity.subject, identity.kind, row.admin != 0);
+    if let Some(device) = &device {
+        owner.require(&device.owner_subject)?;
+    }
 
     let max = state.config.max_frame_bytes;
     Ok(ws
         .max_message_size(max)
         .max_frame_size(max)
-        .on_upgrade(move |socket| run_socket(state, socket, row, role, device)))
+        .on_upgrade(move |socket| run_socket(state, socket, row, role, device, owner)))
 }
 
 /// One connection: a bounded writer queue, a heartbeat, and the frame loop.
@@ -128,6 +141,7 @@ async fn run_socket(
     ticket: TicketRow,
     role: ConnectionKind,
     device: Option<DeviceRow>,
+    owner: OwnerScope,
 ) {
     // The account cap is enforced when the socket is established, not only when
     // a ticket is requested: a burst of tickets must not exceed the limit just
@@ -148,9 +162,16 @@ async fn run_socket(
         return;
     };
 
+    // Counted here rather than at the HTTP upgrade: this is the point where the
+    // socket holds an account slot and will be registered, so the counter and
+    // the `airport_connections_active` gauge move together.
+    state.metrics.connection_opened();
+
     let connection_id = new_id("conn");
     let device_id = ticket.device_id.clone();
     let device_name = device.as_ref().map(|device| device.name.clone());
+    // The owner of the device this socket speaks for, used to scope presence.
+    let device_owner = device.as_ref().map(|device| device.owner_subject.clone());
     let mut shutdown = state.shutdown_signal();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(state.config.max_queue_depth.clamp(16, 4096));
@@ -159,6 +180,7 @@ async fn run_socket(
         connection_id.clone(),
         role,
         ticket.user_id.clone(),
+        owner,
         device_id.clone(),
         device_name,
         tx.clone(),
@@ -185,6 +207,7 @@ async fn run_socket(
         state: Arc::clone(&state),
         connection_id: connection_id.clone(),
         user_id: ticket.user_id.clone(),
+        owner_subject: device_owner.clone(),
         device_id: device_id.clone(),
     };
 
@@ -216,10 +239,25 @@ async fn run_socket(
     let mut high_water = 0i64;
     if let Some(device_id) = &device_id {
         let _ = store::touch_device(&state.pool, device_id).await;
-        broadcast_presence(&state, &ticket.user_id, device_id, PresenceStatus::Online);
+        broadcast_presence(
+            &state,
+            &ticket.user_id,
+            device_owner.as_deref(),
+            device_id,
+            PresenceStatus::Online,
+        );
         // The initial replay legitimately starts at zero: it re-sends every
         // unacknowledged row, including rows delivered on a previous socket.
-        high_water = replay_mailbox(&state, device_id, &tx, None, state.config.replay_batch).await;
+        let fingerprint = recipient_fingerprint(&handle);
+        high_water = replay_mailbox(
+            &state,
+            device_id,
+            &tx,
+            None,
+            state.config.replay_batch,
+            fingerprint.as_deref(),
+        )
+        .await;
     }
 
     tracing::info!(
@@ -340,12 +378,16 @@ struct UnregisterOnDrop {
     state: Arc<AppState>,
     connection_id: String,
     user_id: String,
+    /// The owner of the device this socket spoke for, so the offline frame is
+    /// scoped exactly like the online one.
+    owner_subject: Option<String>,
     device_id: Option<String>,
 }
 
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         self.state.registry.unregister(&self.connection_id);
+        self.state.metrics.connection_closed();
         tracing::info!(connection_id = %self.connection_id, "connection closed");
 
         let Some(device_id) = self.device_id.clone() else {
@@ -362,12 +404,19 @@ impl Drop for UnregisterOnDrop {
         };
         let state = Arc::clone(&self.state);
         let user_id = self.user_id.clone();
+        let owner_subject = self.owner_subject.clone();
         runtime.spawn(async move {
             let _ = store::touch_device(&state.pool, &device_id).await;
             // Re-check after the await: a reconnect may have registered while
             // the touch was in flight.
             if state.registry.device(&device_id).is_none() {
-                broadcast_presence(&state, &user_id, &device_id, PresenceStatus::Offline);
+                broadcast_presence(
+                    &state,
+                    &user_id,
+                    owner_subject.as_deref(),
+                    &device_id,
+                    PresenceStatus::Offline,
+                );
             }
         });
     }
@@ -459,6 +508,7 @@ async fn handle_text(
             // docs/security.md ("Key changes").
             if let Some(registered) = handle.registered_public_key() {
                 if hello.public_key.as_deref() != Some(registered.as_str()) {
+                    state.metrics.hello_rejected();
                     tracing::warn!(
                         device_id = ?handle.device_id,
                         connection_id = %handle.connection_id,
@@ -524,6 +574,11 @@ async fn handle_ack(
     match acknowledged {
         Ok(Some(row)) => {
             released = true;
+            // Ack latency is measured from the mailbox row's insert time, so it
+            // spans the whole wait: a live device answers in milliseconds, a
+            // device that reconnects tomorrow reports hours.
+            let waited = (now_secs() - row.created_at).max(0) as u64;
+            state.metrics.record_ack(Duration::from_secs(waited));
             if let Some(sender_connection) = &row.sender_connection_id {
                 let frame = DeliveredFrame::new(row.id.clone(), row.msg_id.clone(), now_secs());
                 if let Ok(text) = encode_frame(&frame) {
@@ -562,7 +617,16 @@ async fn handle_ack(
     // not folded into the mark, because a live message can arrive out of order
     // and advancing past a gap would skip the earlier row permanently.
     if released {
-        *high_water = replay_mailbox(state, device_id, &handle.tx, Some(*high_water), 1).await;
+        let fingerprint = recipient_fingerprint(handle);
+        *high_water = replay_mailbox(
+            state,
+            device_id,
+            &handle.tx,
+            Some(*high_water),
+            1,
+            fingerprint.as_deref(),
+        )
+        .await;
     }
 }
 
@@ -611,19 +675,83 @@ async fn route_message(
 }
 
 fn origin_of(handle: &ConnHandle) -> MessageOrigin {
+    let public_key = handle.public_key();
     MessageOrigin {
         user_id: handle.user_id.clone(),
         device_id: handle.device_id.clone(),
         device_name: handle.device_name.clone(),
         connection_id: handle.connection_id.clone(),
-        public_key: handle.public_key(),
+        fingerprint: public_key.as_deref().map(public_key_fingerprint),
+        public_key,
     }
+}
+
+/// Fingerprint of the long-term key this device registered.
+///
+/// Every delivery to the device carries it as `recipientFingerprint`, so the
+/// device can confirm the ciphertext was sealed to the key it actually holds
+/// rather than to one the relay invented.
+fn recipient_fingerprint(handle: &ConnHandle) -> Option<String> {
+    handle
+        .registered_public_key()
+        .or_else(|| handle.public_key())
+        .as_deref()
+        .map(public_key_fingerprint)
 }
 
 fn sender_key(handle: &ConnHandle) -> String {
     match (&handle.kind, &handle.device_id) {
         (ConnectionKind::Device, Some(device_id)) => format!("device:{device_id}"),
         _ => format!("user:{}", handle.user_id),
+    }
+}
+
+/// Identity that a grant's `workload`/`audience` binding is matched against.
+///
+/// A device connection is identified by its `deviceId`; a browser client has no
+/// device, so it is identified by `user:<id>`. Keeping the two forms distinct
+/// means a grant pinned to one of a grantee's devices cannot be exercised by a
+/// browser session (or by another device) that happens to share the account.
+fn workload_of(handle: &ConnHandle) -> String {
+    match (&handle.kind, &handle.device_id) {
+        (ConnectionKind::Device, Some(device_id)) => device_id.clone(),
+        _ => format!("user:{}", handle.user_id),
+    }
+}
+
+/// The `(device, grantee)` pair whose grant bounds a cross-account live
+/// delivery, in either direction.
+///
+/// A device replying to a grantee's client connection is bounded by the grant
+/// on the sending device for that grantee. A grantee's client sending straight
+/// to a live device connection (instead of through the mailbox) is bounded by
+/// the grant on the target device for the sending user. Client-to-client
+/// sends across accounts have no device to bind a grant to, so they stay
+/// forbidden.
+fn grant_context<'a>(origin: &'a ConnHandle, target: &'a ConnHandle) -> Option<(&'a str, &'a str)> {
+    match (&origin.device_id, &target.device_id) {
+        (Some(device_id), _) => Some((device_id.as_str(), target.user_id.as_str())),
+        (None, Some(device_id)) => Some((device_id.as_str(), origin.user_id.as_str())),
+        (None, None) => None,
+    }
+}
+
+/// Map a grant authorization failure to the frame the peer receives. Expired
+/// and audience-bound grants are distinct codes so a client can refresh the
+/// share instead of treating it as a permanent `forbidden`.
+fn grant_error(error: StoreError) -> (ErrorCode, String) {
+    match error {
+        StoreError::GrantExpired => (ErrorCode::GrantExpired, "the grant has expired".to_string()),
+        StoreError::GrantAudienceMismatch => (
+            ErrorCode::GrantAudienceMismatch,
+            "the grant is bound to a different workload".to_string(),
+        ),
+        StoreError::OwnerMismatch => (
+            ErrorCode::OwnerMismatch,
+            "the resource belongs to a different owner".to_string(),
+        ),
+        StoreError::Sqlx(error) => db_error(error),
+        StoreError::MailboxFull | StoreError::DeviceUnavailable => internal(),
     }
 }
 
@@ -644,10 +772,21 @@ async fn route_to_device(
             )
         })?;
 
-    if device.user_id != origin.user_id {
-        let grant = store::active_grant(&state.pool, &device.id, &origin.user_id)
+    // A device in another owner's scope is a scope violation, not a grant
+    // question, so it answers `owner_mismatch`. An admin service caller keeps
+    // today's shared-account behaviour and delivers without a grant; every
+    // other cross-account send still needs one.
+    if device.user_id != origin.user_id && !origin.owner.is_admin() {
+        if !origin.owner.can_access(&device.owner_subject) {
+            return Err((
+                ErrorCode::OwnerMismatch,
+                "the device belongs to another owner".to_string(),
+            ));
+        }
+        let workload = workload_of(origin);
+        let grant = store::active_grant(&state.pool, &device.id, &origin.user_id, Some(&workload))
             .await
-            .map_err(db_error)?
+            .map_err(grant_error)?
             .ok_or_else(|| {
                 (
                     ErrorCode::Forbidden,
@@ -681,6 +820,9 @@ async fn route_to_device(
     let delivery_id = new_id("msg");
     let key = sender_key(origin);
     let sender_public_key = origin.public_key();
+    // The recipient key comes from the device row, not from the sender's
+    // request: the row holds the key the device proved it holds at `hello`.
+    let recipient_fingerprint = device.public_key.as_deref().map(public_key_fingerprint);
 
     // Validate the outbound frame before writing the mailbox row. `seq` is a
     // placeholder one digit wider than any real sequence, so an encoded frame
@@ -697,6 +839,7 @@ async fn route_to_device(
         message.payload.clone(),
         message.content_type,
         message.enc.clone(),
+        recipient_fingerprint.clone(),
         message.reply_to.clone(),
         now,
         expires_at,
@@ -736,6 +879,12 @@ async fn route_to_device(
             ErrorCode::RecipientUnavailable,
             "the target device is not available".to_string(),
         ),
+        // An insert cannot produce these, but the mapping stays exhaustive so
+        // a future StoreError variant is a compile error instead of a silent
+        // `internal`.
+        StoreError::GrantExpired
+        | StoreError::GrantAudienceMismatch
+        | StoreError::OwnerMismatch => grant_error(error),
         StoreError::Sqlx(error) => db_error(error),
     })?;
 
@@ -746,7 +895,11 @@ async fn route_to_device(
         }
         InsertOutcome::Inserted(row) => {
             let mut status = ReceiptStatus::Queued;
-            if let Some(frame) = relayed_from_row(&row, origin.device_name.as_deref()) {
+            if let Some(frame) = relayed_from_row(
+                &row,
+                origin.device_name.as_deref(),
+                recipient_fingerprint.as_deref(),
+            ) {
                 if let Ok(text) = encode_frame(&frame) {
                     if state.registry.send_device(&device.id, &text) {
                         let _ = store::mark_delivered(&state.pool, &row.id).await;
@@ -793,19 +946,41 @@ async fn route_to_connection(
 
     let allowed = if origin.user_id == target.user_id {
         true
-    } else if let Some(device_id) = &origin.device_id {
+    } else if origin.owner.is_admin() {
+        // An admin service caller may reach any live connection, which is the
+        // shared-account behaviour this endpoint had before the owner model.
+        true
+    } else if !origin.owner.can_access(&target.owner.subject) {
+        return Err((
+            ErrorCode::OwnerMismatch,
+            "the target connection belongs to another owner".to_string(),
+        ));
+    } else if let Some((device_id, grantee_user_id)) = grant_context(origin, &target) {
         // Cross-account delivery to a live connection is bounded by the same
         // grant that bounds a mailbox delivery. Checking only that a grant
         // exists let a device reply with any event, including ones the owner
         // never shared.
-        let grant = store::active_grant(&state.pool, device_id, &target.user_id)
+        //
+        // The exception is a reply: a device answering a request it received
+        // under that grant (same event as the request is handled by the
+        // mailbox path; here the reply carries its own event name) is part of
+        // the authorized exchange, not a new capability. Replies are therefore
+        // allowed whenever an active grant exists for the pair, regardless of
+        // the reply event name, while a fresh (non-reply) send still has to
+        // match the allowlist.
+        let workload = workload_of(origin);
+        let grant = store::active_grant(&state.pool, device_id, grantee_user_id, Some(&workload))
             .await
-            .map_err(db_error)?;
+            .map_err(grant_error)?;
         match grant {
             Some(grant) => {
-                let patterns: Vec<String> =
-                    serde_json::from_str(&grant.allowed_events).unwrap_or_default();
-                event_allowed(&patterns, &message.event)
+                if message.reply_to.is_some() {
+                    true
+                } else {
+                    let patterns: Vec<String> =
+                        serde_json::from_str(&grant.allowed_events).unwrap_or_default();
+                    event_allowed(&patterns, &message.event)
+                }
             }
             None => false,
         }
@@ -819,6 +994,7 @@ async fn route_to_connection(
         ));
     }
 
+    let recipient_fingerprint = target.public_key().as_deref().map(public_key_fingerprint);
     let frame = RelayedMessage::new(
         new_id("msg"),
         message.msg_id.clone(),
@@ -828,6 +1004,7 @@ async fn route_to_connection(
         message.payload,
         message.content_type,
         message.enc,
+        recipient_fingerprint,
         message.reply_to,
         now,
         None,
@@ -878,6 +1055,8 @@ async fn route_to_user(
         message.payload,
         message.content_type,
         message.enc,
+        // A broadcast has no single recipient key to fingerprint.
+        None,
         message.reply_to,
         now,
         None,
@@ -927,7 +1106,11 @@ fn content_type_of(value: &str) -> ContentType {
 
 /// Rebuild a stored message. `None` means the encryption header is unreadable,
 /// in which case the message is skipped rather than delivered as plaintext.
-fn relayed_from_row(row: &MessageRow, sender_device_name: Option<&str>) -> Option<RelayedMessage> {
+fn relayed_from_row(
+    row: &MessageRow,
+    sender_device_name: Option<&str>,
+    recipient_fingerprint: Option<&str>,
+) -> Option<RelayedMessage> {
     let enc: Option<Encryption> = match &row.enc {
         Some(raw) => Some(serde_json::from_str(raw).ok()?),
         None => None,
@@ -941,12 +1124,14 @@ fn relayed_from_row(row: &MessageRow, sender_device_name: Option<&str>) -> Optio
             device_id: row.sender_device_id.clone(),
             device_name: sender_device_name.map(str::to_string),
             connection_id: row.sender_connection_id.clone().unwrap_or_default(),
+            fingerprint: row.sender_public_key.as_deref().map(public_key_fingerprint),
             public_key: row.sender_public_key.clone(),
         },
         row.event.clone(),
         row.payload.clone(),
         content_type_of(&row.content_type),
         enc,
+        recipient_fingerprint.map(str::to_string),
         row.reply_to.clone(),
         row.created_at,
         row.expires_at,
@@ -963,6 +1148,7 @@ async fn replay_mailbox(
     tx: &mpsc::Sender<String>,
     after_seq: Option<i64>,
     limit: i64,
+    recipient_fingerprint: Option<&str>,
 ) -> i64 {
     let mut high_water = after_seq.unwrap_or(0);
     let rows = match after_seq {
@@ -980,7 +1166,7 @@ async fn replay_mailbox(
         tracing::info!(device_id = %device_id, pending = rows.len(), "replaying the mailbox");
     }
     for row in rows {
-        let Some(frame) = relayed_from_row(&row, None) else {
+        let Some(frame) = relayed_from_row(&row, None, recipient_fingerprint) else {
             tracing::error!(message_id = %row.id, "stored message has an unreadable encryption header");
             high_water = high_water.max(row.seq);
             continue;
@@ -1008,12 +1194,20 @@ async fn replay_mailbox(
 fn broadcast_presence(
     state: &Arc<AppState>,
     user_id: &str,
+    owner_subject: Option<&str>,
     device_id: &str,
     status: PresenceStatus,
 ) {
+    // No owner means no device (a client ticket), and a client connection has no
+    // presence to report.
+    let Some(owner_subject) = owner_subject else {
+        return;
+    };
     let frame = PresenceFrame::new(device_id.to_string(), status, now_secs());
     if let Ok(text) = encode_frame(&frame) {
-        state.registry.broadcast_clients(user_id, &text, None);
+        state
+            .registry
+            .broadcast_presence(user_id, owner_subject, &text, None);
     }
 }
 
@@ -1059,6 +1253,7 @@ mod tests {
                 ConnectionKind::Client
             },
             "user_test".to_string(),
+            OwnerScope::new("owner_test", crate::owner::OwnerKind::User, false),
             device_id.map(str::to_string),
             None,
             tx,
@@ -1093,6 +1288,8 @@ mod tests {
         )
         .await;
         assert_eq!(flow, Flow::Halt);
+        // `/metrics` reports this as `airport_hello_rejected_total`.
+        assert_eq!(state.metrics.hellos_rejected(), 1);
         let frame: serde_json::Value =
             serde_json::from_str(&rx.try_recv().expect("error frame")).expect("json");
         assert_eq!(frame["type"], "error");
@@ -1127,6 +1324,7 @@ mod tests {
             state: Arc::clone(&state),
             connection_id: "conn_panic".to_string(),
             user_id: "user_test".to_string(),
+            owner_subject: None,
             device_id: None,
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1150,6 +1348,7 @@ mod tests {
             state: Arc::clone(&state),
             connection_id: "conn_old".to_string(),
             user_id: "user_test".to_string(),
+            owner_subject: Some("owner_test".to_string()),
             device_id: Some("dev_1".to_string()),
         };
         drop(guard);

@@ -549,6 +549,7 @@ class Scenario {
     );
 
     this.secret = crypto.randomBytes(32).toString("hex");
+    this.adminToken = crypto.randomBytes(32).toString("hex");
     this.logs = [];
     this.processes = new Set();
     this.connections = [];
@@ -634,6 +635,7 @@ class Scenario {
       AIRPORT_BIND_ADDR: `127.0.0.1:${this.port}`,
       AIRPORT_DATABASE_URL: "sqlite://airport.db",
       AIRPORT_JWT_SECRET: this.secret,
+      AIRPORT_SERVICE_ADMIN_TOKEN: this.adminToken,
       AIRPORT_ALLOW_REGISTRATION: "true",
       AIRPORT_AUTH_ATTEMPTS_PER_MINUTE: "1000",
       AIRPORT_LOG_FORMAT: "text",
@@ -693,6 +695,28 @@ class Scenario {
 
   // -- accounts and devices -------------------------------------------------
 
+  // Register through the operator capability, the way the Website provisions
+  // Airport accounts in production. A plain self-registration is bound to its
+  // own `user:<id>` owner scope (A-04), which correctly refuses the cross-owner
+  // grant this proof exercises; an operator registration that names no owner
+  // lands in the shared `legacy-service` scope both accounts then share.
+  async registerOperatorProvisioned(client, email, password, displayName) {
+    const response = await fetch(`${this.base}/api/v1/auth/register`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-airport-admin-capability": this.adminToken,
+      },
+      body: JSON.stringify({ email, password, displayName }),
+    });
+    const body = await response.text();
+    assert.ok(
+      response.ok,
+      `operator registration for ${email} failed: HTTP ${response.status} ${body}`,
+    );
+    return client.login(email, password);
+  }
+
   async registerAccounts() {
     const password = `e2e-${crypto.randomBytes(12).toString("hex")}`;
     this.owner = new this.AirportClient({ baseUrl: this.base });
@@ -700,9 +724,19 @@ class Scenario {
     this.ownerEmail = `e2e-${this.runId}-owner@example.test`;
     this.guestEmail = `e2e-${this.runId}-guest@example.test`;
 
-    const owner = await this.owner.register(this.ownerEmail, password, "E2E Owner");
+    const owner = await this.registerOperatorProvisioned(
+      this.owner,
+      this.ownerEmail,
+      password,
+      "E2E Owner",
+    );
     this.ownerUser = owner.user;
-    const guest = await this.guest.register(this.guestEmail, password, "E2E Guest");
+    const guest = await this.registerOperatorProvisioned(
+      this.guest,
+      this.guestEmail,
+      password,
+      "E2E Guest",
+    );
     this.guestUser = guest.user;
     assert.notEqual(this.ownerUser.id, this.guestUser.id, "two distinct accounts");
     const me = await this.owner.me();
