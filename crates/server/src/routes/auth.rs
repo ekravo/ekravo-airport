@@ -144,6 +144,27 @@ async fn issue_session(state: &Arc<AppState>, user: &UserRow) -> Result<AuthResp
     })
 }
 
+/// The single answer every successful `register` call returns, whatever the
+/// database said. Keeping one status and one body for the new-account and
+/// duplicate-account branches is what makes the endpoint useless as an
+/// account-enumeration oracle: a caller cannot tell whether the address was
+/// already taken. Callers sign in afterwards to obtain a session.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterResponse {
+    pub status: &'static str,
+    pub message: &'static str,
+}
+
+impl RegisterResponse {
+    fn accepted() -> Self {
+        Self {
+            status: "accepted",
+            message: "registration received; sign in with your email and password to continue",
+        }
+    }
+}
+
 pub async fn register(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -190,43 +211,43 @@ pub async fn register(
     // milliseconds and a free one in tens of milliseconds, which turns this
     // endpoint into an account-enumeration oracle.
     let password_hash = hash_registration_password(&request.password)?;
-    if store::user_by_email(&state.pool, &email).await?.is_some() {
-        return Err(ApiError::conflict(
-            "an account with that email already exists",
-        ));
+
+    // Both branches below answer with the identical `202 Accepted` body. The
+    // route is therefore "create the account if it is missing", not "report
+    // whether it exists": a duplicate silently keeps the stored password hash
+    // and never issues a session. The caller signs in afterwards, which is the
+    // only place credentials are checked.
+    if store::user_by_email(&state.pool, &email).await?.is_none() {
+        let user_id = new_id("usr");
+        match store::create_user_guarded(
+            &state.pool,
+            &user_id,
+            &email,
+            &password_hash,
+            display_name.as_deref(),
+            state.config.allow_registration,
+        )
+        .await
+        {
+            Ok(store::CreateUserOutcome::Created) => {
+                tracing::info!(user_id = %user_id, "account registered");
+            }
+            // A concurrent registration won the race, or the instance closed
+            // registration between the check and the insert. The first case is
+            // indistinguishable from a duplicate, so it takes the same generic
+            // answer. The second is a property of the instance, not of the
+            // address, and stays a 403.
+            Ok(store::CreateUserOutcome::RegistrationClosed) => {
+                return Err(ApiError::forbidden(
+                    "registration is closed on this Airport instance",
+                ))
+            }
+            Err(error) if is_unique_violation(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 
-    let user_id = new_id("usr");
-    match store::create_user_guarded(
-        &state.pool,
-        &user_id,
-        &email,
-        &password_hash,
-        display_name.as_deref(),
-        state.config.allow_registration,
-    )
-    .await
-    {
-        Ok(store::CreateUserOutcome::Created) => {}
-        Ok(store::CreateUserOutcome::RegistrationClosed) => {
-            return Err(ApiError::forbidden(
-                "registration is closed on this Airport instance",
-            ))
-        }
-        Err(error) if is_unique_violation(&error) => {
-            return Err(ApiError::conflict(
-                "an account with that email already exists",
-            ))
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    let user = store::user_by_id(&state.pool, &user_id)
-        .await?
-        .ok_or_else(|| ApiError::internal("the account could not be created"))?;
-    let session = issue_session(&state, &user).await?;
-    tracing::info!(user_id = %user.id, "account registered");
-    Ok((StatusCode::CREATED, Json(session)))
+    Ok((StatusCode::ACCEPTED, Json(RegisterResponse::accepted())))
 }
 
 pub async fn login(
@@ -419,37 +440,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_registration_still_pays_the_password_hash() {
+    async fn duplicate_registration_is_indistinguishable_from_a_new_one() {
         let state = state().await;
         let addr = SocketAddr::from(([127, 0, 0, 1], 4000));
-        REGISTRATION_HASHES.store(0, Ordering::Relaxed);
+        // The counter is process-global and other tests register concurrently, so
+        // only deltas of at least one are meaningful here.
+        let before_fresh = REGISTRATION_HASHES.load(Ordering::Relaxed);
 
-        register(
+        let (fresh_status, fresh_body) = call_register(&state, addr, "oracle@example.com").await;
+        assert!(REGISTRATION_HASHES.load(Ordering::Relaxed) > before_fresh);
+
+        let before_duplicate = REGISTRATION_HASHES.load(Ordering::Relaxed);
+        let (duplicate_status, duplicate_body) =
+            call_register(&state, addr, "oracle@example.com").await;
+        assert!(
+            REGISTRATION_HASHES.load(Ordering::Relaxed) > before_duplicate,
+            "the duplicate path must hash before it answers"
+        );
+
+        // Same status and byte-identical body: the endpoint cannot be used to
+        // learn whether an address is already registered.
+        assert_eq!(fresh_status, StatusCode::ACCEPTED);
+        assert_eq!(duplicate_status, fresh_status);
+        assert_eq!(duplicate_body, fresh_body);
+        assert!(
+            !fresh_body.contains("already exists"),
+            "the response must not mention existing accounts: {fresh_body}"
+        );
+
+        // A duplicate must not create a second account, and neither branch
+        // hands out a session (the caller signs in instead).
+        assert_eq!(store::user_count(&state.pool).await.expect("count"), 1);
+        assert!(!fresh_body.contains("accessToken"));
+    }
+
+    #[tokio::test]
+    async fn registration_never_reveals_whether_an_address_exists() {
+        let state = state().await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4001));
+
+        // A taken address and a free one answer with the same status and body.
+        let (_, taken) = call_register(&state, addr, "taken@example.com").await;
+        let (_, taken_again) = call_register(&state, addr, "taken@example.com").await;
+        let (_, free) = call_register(&state, addr, "free@example.com").await;
+        assert_eq!(taken, taken_again);
+        assert_eq!(taken, free);
+    }
+
+    /// Drive the handler and flatten the response so two calls can be compared.
+    async fn call_register(
+        state: &Arc<AppState>,
+        addr: SocketAddr,
+        email: &str,
+    ) -> (StatusCode, String) {
+        let response = register(
             State(state.clone()),
             ConnectInfo(addr),
             HeaderMap::new(),
-            request("oracle@example.com"),
+            request(email),
         )
         .await
-        .expect("first registration");
-        assert_eq!(REGISTRATION_HASHES.load(Ordering::Relaxed), 1);
-
-        let error = match register(
-            State(state),
-            ConnectInfo(addr),
-            HeaderMap::new(),
-            request("oracle@example.com"),
+        .expect("registration answers")
+        .into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024)
+            .await
+            .expect("body");
+        (
+            status,
+            String::from_utf8(bytes.to_vec()).expect("utf-8 body"),
         )
-        .await
-        {
-            Ok(_) => panic!("a duplicate address must conflict"),
-            Err(error) => error,
-        };
-        assert_eq!(error.status, StatusCode::CONFLICT);
-        assert_eq!(
-            REGISTRATION_HASHES.load(Ordering::Relaxed),
-            2,
-            "the duplicate path must hash before it answers"
-        );
     }
 }

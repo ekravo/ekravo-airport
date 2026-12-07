@@ -111,6 +111,9 @@ async fn decode(response: reqwest::Response) -> (u16, Value) {
     (status, value)
 }
 
+/// Register, then sign in. `register` deliberately answers the same generic
+/// `202 Accepted` whether or not the address was free, so the session has to
+/// come from `login`.
 async fn register(server: &TestServer, email: &str) -> (String, String) {
     let (status, body) = post(
         server,
@@ -119,13 +122,22 @@ async fn register(server: &TestServer, email: &str) -> (String, String) {
         None,
     )
     .await;
-    assert_eq!(status, 201, "registration failed: {body}");
+    assert_eq!(status, 202, "registration failed: {body}");
+    assert_eq!(body["status"], "accepted", "generic body: {body}");
+    let (status, session) = post(
+        server,
+        "/api/v1/auth/login",
+        json!({ "email": email, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "sign-in after registration failed: {session}");
     (
-        body["accessToken"]
+        session["accessToken"]
             .as_str()
             .expect("access token")
             .to_string(),
-        body["user"]["id"].as_str().expect("user id").to_string(),
+        session["user"]["id"].as_str().expect("user id").to_string(),
     )
 }
 
@@ -286,14 +298,20 @@ async fn auth_requires_credentials_and_refresh_tokens_rotate() {
     .await;
     assert_eq!(status, 401);
 
-    let (status, _) = post(
+    // A duplicate registration is indistinguishable from a fresh one.
+    let (status, body) = post(
         &server,
         "/api/v1/auth/register",
         json!({ "email": "alice@example.com", "password": PASSWORD }),
         None,
     )
     .await;
-    assert_eq!(status, 409);
+    assert_eq!(status, 202);
+    assert_eq!(body["status"], "accepted");
+    assert!(
+        body.get("accessToken").is_none(),
+        "register must not hand out a session: {body}"
+    );
 
     let (status, login) = post(
         &server,
@@ -1090,6 +1108,89 @@ async fn encrypted_payloads_pass_through_untouched() {
 }
 
 #[tokio::test]
+async fn envelopes_carry_both_key_fingerprints() {
+    use airport_server::crypto::public_key_fingerprint;
+
+    let server = spawn().await;
+    let (access, _) = register(&server, "fingerprint@example.com").await;
+    let device_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let (device_id, credential) =
+        pair_device_with_key(&server, &access, "Fingerprinted", Some(&device_key)).await;
+
+    // The device DTO publishes the fingerprint so a user can compare it with the
+    // one the device prints locally.
+    let (status, body) = get(&server, "/api/v1/devices", Some(&access)).await;
+    assert_eq!(status, 200, "device list failed: {body}");
+    assert_eq!(body["devices"][0]["publicKey"], device_key);
+    assert_eq!(
+        body["devices"][0]["publicKeyFingerprint"],
+        public_key_fingerprint(&device_key)
+    );
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    let client_key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    send_frame(
+        &mut client,
+        json!({ "v": 1, "type": "hello", "publicKey": client_key }),
+    )
+    .await;
+
+    send_frame(
+        &mut client,
+        message(&device_id, "m-fp", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+
+    let delivered = read_type(&mut device, "msg").await;
+    assert_eq!(delivered["from"]["publicKey"], client_key);
+    assert_eq!(
+        delivered["from"]["fingerprint"],
+        public_key_fingerprint(&client_key),
+        "the sender fingerprint must describe the sender key"
+    );
+    assert_eq!(
+        delivered["recipientFingerprint"],
+        public_key_fingerprint(&device_key),
+        "the recipient fingerprint must describe the device's own key"
+    );
+
+    // A reply back to the live connection carries the device's fingerprint and
+    // the client key's fingerprint as the recipient.
+    let connection_id = delivered["from"]["connectionId"]
+        .as_str()
+        .expect("connection id")
+        .to_string();
+    send_frame(
+        &mut device,
+        json!({
+            "v": 1,
+            "type": "msg",
+            "msgId": "m-fp-reply",
+            "to": { "kind": "connection", "id": connection_id },
+            "event": "chat.reply",
+            "payload": r#"{"text":"hello"}"#,
+        }),
+    )
+    .await;
+
+    let reply = read_type(&mut client, "msg").await;
+    assert_eq!(
+        reply["from"]["fingerprint"],
+        public_key_fingerprint(&device_key)
+    );
+    assert_eq!(
+        reply["recipientFingerprint"],
+        public_key_fingerprint(&client_key)
+    );
+}
+
+#[tokio::test]
 async fn mailbox_drains_past_the_replay_batch() {
     let mut config = Config::dev_defaults();
     config.replay_batch = 1;
@@ -1698,7 +1799,9 @@ async fn a_replaced_device_socket_does_not_mark_the_device_offline() {
 }
 
 /// Register and keep both halves of the session. Most tests only need the
-/// access token; the session tests need the refresh token too.
+/// access token; the session tests need the refresh token too. The session
+/// comes from `login` because `register` answers generically for both a new and
+/// an already-registered address.
 async fn register_session(server: &TestServer, email: &str) -> (String, String) {
     let (status, body) = post(
         server,
@@ -1707,7 +1810,15 @@ async fn register_session(server: &TestServer, email: &str) -> (String, String) 
         None,
     )
     .await;
-    assert_eq!(status, 201, "registration failed: {body}");
+    assert_eq!(status, 202, "registration failed: {body}");
+    let (status, body) = post(
+        server,
+        "/api/v1/auth/login",
+        json!({ "email": email, "password": PASSWORD }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "sign-in after registration failed: {body}");
     (
         body["accessToken"]
             .as_str()
@@ -2376,6 +2487,230 @@ async fn shutdown_sends_a_close_frame_and_clears_presence() {
             tokio::time::Instant::now() < deadline,
             "the socket did not unregister: count={}",
             server.state.registry.connection_count()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// --- Metrics (`/metrics`) ---------------------------------------------------
+
+/// Fetch a route as raw text, keeping the content type: Prometheus clients pick
+/// the exposition format from it, not from the path.
+async fn get_text(server: &TestServer, path: &str) -> (u16, String, String) {
+    let response = reqwest::Client::new()
+        .get(format!("{}{path}", server.http))
+        .send()
+        .await
+        .expect("request");
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = response.text().await.expect("body");
+    (status, body, content_type)
+}
+
+/// The value of one sample, by exact series name (labels included).
+fn metric_value(text: &str, series: &str) -> f64 {
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(' ') {
+            if name == series {
+                return value
+                    .parse()
+                    .unwrap_or_else(|_| panic!("unparseable sample: {line}"));
+            }
+        }
+    }
+    panic!("series {series} is missing from:\n{text}");
+}
+
+/// A scraper rejects the whole payload on one bad line, so assert the shape of
+/// every line rather than only the series this test cares about.
+fn assert_valid_prometheus(text: &str) {
+    for line in text.lines() {
+        assert!(!line.trim().is_empty(), "blank line in exposition");
+        if line.starts_with('#') {
+            assert!(
+                line.starts_with("# HELP ") || line.starts_with("# TYPE "),
+                "unexpected comment line: {line}"
+            );
+            continue;
+        }
+        let (series, value) = line
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("sample without a value: {line}"));
+        assert!(series.starts_with("airport_"), "unprefixed series: {line}");
+        assert!(!line.contains("NaN"), "NaN in exposition: {line}");
+        let parsed: f64 = value
+            .parse()
+            .unwrap_or_else(|_| panic!("unparseable value: {line}"));
+        assert!(parsed.is_finite(), "non-finite value: {line}");
+    }
+}
+
+/// `/metrics` is unauthenticated (no operator credential exists to gate it) and
+/// must expose every series the operations dashboard reads.
+#[tokio::test]
+async fn metrics_endpoint_is_public_and_exposes_every_series() {
+    let server = spawn().await;
+
+    let (status, body, content_type) = get_text(&server, "/metrics").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        content_type.starts_with("text/plain"),
+        "Prometheus scrapers require the text exposition content type, got {content_type}"
+    );
+
+    for name in [
+        "airport_connections_active",
+        "airport_connections_opened_total",
+        "airport_connections_closed_total",
+        "airport_queue_depth",
+        "airport_ack_latency_seconds",
+        "airport_acks_applied_total",
+        "airport_hello_rejected_total",
+        "airport_dead_letters_total",
+    ] {
+        assert!(
+            body.contains(&format!("# TYPE {name} ")),
+            "missing {name} in:\n{body}"
+        );
+    }
+    assert!(body.contains("airport_ack_latency_seconds_bucket{le=\"+Inf\"}"));
+    assert!(body.contains("airport_ack_latency_seconds_count"));
+
+    // Nothing has happened yet, so every counter is zero and nothing is queued.
+    assert_eq!(metric_value(&body, "airport_connections_active"), 0.0);
+    assert_eq!(metric_value(&body, "airport_queue_depth"), 0.0);
+    assert_eq!(metric_value(&body, "airport_dead_letters_total"), 0.0);
+    assert_eq!(metric_value(&body, "airport_hello_rejected_total"), 0.0);
+
+    assert_valid_prometheus(&body);
+}
+
+/// A refused `hello` is an authentication event: it must be counted, and the
+/// connection gauge must follow the socket down.
+#[tokio::test]
+async fn a_rejected_hello_and_its_connection_are_counted() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "metrics-hello@example.com").await;
+    let registered = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let (_, credential) =
+        pair_device_with_key(&server, &access, "Metrics", Some(&registered)).await;
+
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+
+    let (_, body, _) = get_text(&server, "/metrics").await;
+    assert_eq!(
+        metric_value(&body, "airport_connections_active"),
+        1.0,
+        "a live socket must show up in the gauge"
+    );
+    assert_eq!(metric_value(&body, "airport_connections_opened_total"), 1.0);
+
+    let replacement = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "hello", "publicKey": replacement }),
+    )
+    .await;
+    assert_eq!(read_type(&mut device, "error").await["code"], "forbidden");
+
+    // The rejected socket is closed, so wait for the guard to run before
+    // asserting the gauge and the close counter.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body, _) = get_text(&server, "/metrics").await;
+        if metric_value(&body, "airport_connections_active") == 0.0 {
+            assert_eq!(metric_value(&body, "airport_hello_rejected_total"), 1.0);
+            assert_eq!(metric_value(&body, "airport_connections_closed_total"), 1.0);
+            assert_valid_prometheus(&body);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the rejected socket must unregister"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Queue depth is unacknowledged mail; the ack histogram records how long the
+/// row waited. Both must move on a real delivery, not only in a unit test.
+#[tokio::test]
+async fn acknowledgements_move_the_queue_depth_and_the_latency_histogram() {
+    let server = spawn().await;
+    let (access, _) = register(&server, "metrics-ack@example.com").await;
+    let (device_id, credential) = pair_device(&server, &access, "Ack").await;
+
+    // The device is offline, so the message waits in the mailbox.
+    let client_ticket = ticket(&server, &access, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&device_id, "m-metrics", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    let receipt = read_type(&mut client, "ack").await;
+    assert_eq!(receipt["status"], "queued", "{receipt}");
+
+    let (_, body, _) = get_text(&server, "/metrics").await;
+    assert_eq!(
+        metric_value(&body, "airport_queue_depth"),
+        1.0,
+        "one unacknowledged row is queued:\n{body}"
+    );
+    assert_eq!(metric_value(&body, "airport_acks_applied_total"), 0.0);
+
+    // The device connects, receives the replay, and acknowledges it.
+    let device_ticket = ticket(&server, &credential, "device").await;
+    let mut device = connect(&server, &device_ticket).await;
+    read_type(&mut device, "welcome").await;
+    let delivered = read_type(&mut device, "msg").await;
+    assert_eq!(delivered["msgId"], "m-metrics");
+    send_frame(
+        &mut device,
+        json!({ "v": 1, "type": "ack", "msgId": "m-metrics", "seq": delivered["seq"] }),
+    )
+    .await;
+
+    // The ack is a database write, so poll instead of asserting once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, body, _) = get_text(&server, "/metrics").await;
+        if metric_value(&body, "airport_acks_applied_total") == 1.0 {
+            assert_eq!(metric_value(&body, "airport_queue_depth"), 0.0);
+            assert_eq!(
+                metric_value(&body, "airport_ack_latency_seconds_count"),
+                1.0
+            );
+            // Stored and acknowledged within a second, so the observation is in
+            // the smallest buckets and the sum is below one second.
+            assert_eq!(
+                metric_value(&body, "airport_ack_latency_seconds_bucket{le=\"1\"}"),
+                1.0,
+                "{body}"
+            );
+            let sum = metric_value(&body, "airport_ack_latency_seconds_sum");
+            assert!(
+                (0.0..1.0).contains(&sum),
+                "the observed latency must be a fraction of a second, got {sum}"
+            );
+            assert_valid_prometheus(&body);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ack was not reflected in /metrics"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

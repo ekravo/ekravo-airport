@@ -25,7 +25,16 @@ pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<SqlitePo
             SqliteJournalMode::Wal
         });
 
-    options = options.synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+    // FULL, not NORMAL. In WAL mode NORMAL only fsyncs at checkpoints, so a
+    // commit that the server has already acknowledged (an accepted mailbox
+    // write, an ack that retires a message) can still be lost when the machine
+    // loses power before the next checkpoint. A relay must not ack mail it can
+    // forget, so every commit pays for an fsync of the WAL. The trade-off is
+    // throughput: writes are now bounded by fsync latency (roughly a few
+    // hundred to a few thousand commits/second on a local SSD) instead of by
+    // page-cache speed. The write volume here is per-message, not bulk, so the
+    // durability is worth more than the lost batching.
+    options = options.synchronous(sqlx::sqlite::SqliteSynchronous::Full);
 
     let pool = SqlitePoolOptions::new()
         .max_connections(if memory { 1 } else { max_connections })
@@ -67,7 +76,7 @@ fn create_parent_directory(url: &str) -> anyhow::Result<()> {
 }
 
 /// Current schema revision, recorded in SQLite's `user_version`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Bring the database up to `SCHEMA_VERSION`.
 ///
@@ -154,7 +163,7 @@ async fn baseline_tables_exist(tx: &mut sqlx::SqliteConnection) -> anyhow::Resul
 
 /// Ordered schema steps. Each entry takes a database at `target - 1` to
 /// `target`; the loop skips steps the database has already run.
-const MIGRATIONS: &[(i64, &str)] = &[(2, MIGRATION_V2)];
+const MIGRATIONS: &[(i64, &str)] = &[(2, MIGRATION_V2), (3, MIGRATION_V3)];
 
 /// Schema version 1: the original table set. Statements are idempotent, so this
 /// runs on every migration and adds anything a v1 database is missing.
@@ -329,6 +338,46 @@ CREATE UNIQUE INDEX IF NOT EXISTS messages_idempotency
 ALTER TABLE users ADD COLUMN token_epoch INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Schema version 3.
+///
+/// `dead_letter` preserves mailbox rows that the retention sweep has to drop
+/// while they are still unacknowledged, so a message that a device never read
+/// is auditable instead of silently destroyed. The table carries the original
+/// `messages` row verbatim plus `dropped_at` (when the sweep removed it) and
+/// `reason` (why).
+///
+/// Deliberately no foreign key to `devices`: the mailbox row it copies is
+/// removed by `ON DELETE CASCADE` when a device is deleted, and a dead letter
+/// that cascaded away with it would defeat the purpose of keeping the copy.
+/// `id` is the original message id, so a retried batch replaces rather than
+/// duplicates.
+const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS dead_letter (
+    id                   TEXT PRIMARY KEY,
+    target_device_id     TEXT NOT NULL,
+    seq                  INTEGER NOT NULL,
+    sender_key           TEXT NOT NULL,
+    sender_user_id       TEXT NOT NULL,
+    sender_device_id     TEXT,
+    sender_connection_id TEXT,
+    sender_public_key    TEXT,
+    msg_id               TEXT NOT NULL,
+    event                TEXT NOT NULL,
+    content_type         TEXT NOT NULL,
+    payload              TEXT NOT NULL,
+    enc                  TEXT,
+    reply_to             TEXT,
+    created_at           INTEGER NOT NULL,
+    expires_at           INTEGER,
+    delivered_at         INTEGER,
+    acked_at             INTEGER,
+    dropped_at           INTEGER NOT NULL,
+    reason               TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dead_letter_dropped_at ON dead_letter(dropped_at);
+CREATE INDEX IF NOT EXISTS dead_letter_device ON dead_letter(target_device_id, dropped_at);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,6 +401,18 @@ mod tests {
             .map(|(_, _, _, detail)| detail)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[tokio::test]
+    async fn connections_commit_with_full_synchronous() {
+        // SQLite reports 2 for FULL and 1 for NORMAL. An acked mailbox write is
+        // only durable across a power loss with FULL, so guard the setting.
+        let pool = memory_pool().await;
+        let level: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&pool)
+            .await
+            .expect("pragma synchronous");
+        assert_eq!(level, 2, "the write path must use synchronous=FULL");
     }
 
     #[tokio::test]
@@ -529,6 +590,10 @@ mod tests {
         assert!(!columns_of(&pool, "users")
             .await
             .contains(&"token_epoch".to_string()));
+        assert!(
+            columns_of(&pool, "dead_letter").await.is_empty(),
+            "a version 1 database has no dead-letter table"
+        );
 
         migrate(&pool).await.expect("upgrade");
 
@@ -550,6 +615,13 @@ mod tests {
             .expect("the existing account gets the default epoch");
         assert_eq!(epoch, 0);
 
+        assert!(
+            columns_of(&pool, "dead_letter")
+                .await
+                .contains(&"dropped_at".to_string()),
+            "the upgrade must create the dead-letter table"
+        );
+
         insert_second_recipient(&pool)
             .await
             .expect("the same msgId must queue for a second device after the upgrade");
@@ -567,6 +639,57 @@ mod tests {
             .await
             .is_err(),
             "duplicate sequence numbers must still be rejected"
+        );
+    }
+
+    /// The dead-letter table must carry the whole original row plus provenance,
+    /// or the preserved copy cannot answer "what was lost and why".
+    #[tokio::test]
+    async fn the_dead_letter_table_keeps_the_original_row_and_its_provenance() {
+        let pool = memory_pool().await;
+        migrate(&pool).await.expect("schema");
+
+        let columns = columns_of(&pool, "dead_letter").await;
+        for expected in [
+            "id",
+            "target_device_id",
+            "seq",
+            "sender_key",
+            "sender_user_id",
+            "msg_id",
+            "event",
+            "content_type",
+            "payload",
+            "created_at",
+            "acked_at",
+            "dropped_at",
+            "reason",
+        ] {
+            assert!(
+                columns.contains(&expected.to_string()),
+                "dead_letter is missing `{expected}`: {columns:?}"
+            );
+        }
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+             ('dead_letter_dropped_at', 'dead_letter_device')",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("indexes");
+        assert_eq!(indexes.len(), 2, "missing indexes: {indexes:?}");
+
+        // No foreign key: a deleted device must not take its dead letters with
+        // it, otherwise the preserved copy cascades away again.
+        let references: Vec<(i64, i64, String, String, String, String)> =
+            sqlx::query_as("PRAGMA foreign_key_list(dead_letter)")
+                .fetch_all(&pool)
+                .await
+                .expect("foreign keys");
+        assert!(
+            references.is_empty(),
+            "dead_letter must not reference devices: {references:?}"
         );
     }
 

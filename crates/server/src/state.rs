@@ -5,8 +5,10 @@ use sqlx::SqlitePool;
 use tokio::sync::watch;
 
 use crate::config::Config;
+use crate::metrics::Metrics;
 use crate::ratelimit::HttpRateLimiter;
 use crate::registry::Registry;
+use crate::store::RetentionCounters;
 
 /// State shared by every request and socket.
 pub struct AppState {
@@ -14,6 +16,16 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub registry: Arc<Registry>,
     pub http_limits: HttpRateLimiter,
+    /// Process-wide counters for the retention sweep. The dead-letter count is
+    /// what `/metrics` reports and what the cleanup `WARN` quotes; keeping it
+    /// here rather than in a local means every sweep accumulates into the same
+    /// total.
+    pub retention: RetentionCounters,
+    /// Counters and histograms rendered by `/metrics`. They live here because
+    /// the events that move them (socket accept and close, a refused `hello`,
+    /// an applied ack) happen in different tasks but must accumulate into one
+    /// process-wide total.
+    pub metrics: Metrics,
     pub started_at: Instant,
     /// Flips to `true` once, when the process begins shutting down. Every live
     /// socket holds a receiver and closes itself instead of being dropped when
@@ -28,6 +40,8 @@ impl AppState {
             pool,
             registry: Arc::new(Registry::new()),
             http_limits: HttpRateLimiter::new(),
+            retention: RetentionCounters::new(),
+            metrics: Metrics::new(),
             started_at: Instant::now(),
             shutdown: watch::channel(false).0,
         }
@@ -64,6 +78,14 @@ mod tests {
             .await
             .expect("database");
         AppState::new(config, pool)
+    }
+
+    #[tokio::test]
+    async fn the_dead_letter_counter_is_reachable_through_shared_state() {
+        // A3 exposes this counter on `/metrics`; it has to live in the state
+        // every request and the cleanup task share, not in a local.
+        let state = Arc::new(test_state().await);
+        assert_eq!(state.retention.dead_letters(), 0);
     }
 
     #[tokio::test]

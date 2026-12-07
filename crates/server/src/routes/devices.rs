@@ -48,6 +48,10 @@ pub struct DeviceDto {
     pub name: String,
     pub platform: Option<String>,
     pub public_key: Option<String>,
+    /// SHA-256 of `public_key`, grouped in fours. Shown so a user can compare it
+    /// with the fingerprint the device prints locally: a key the relay
+    /// substituted would not match. See [`crate::crypto`].
+    pub public_key_fingerprint: Option<String>,
     pub online: bool,
     pub created_at: String,
     pub last_seen_at: Option<String>,
@@ -58,6 +62,10 @@ fn device_dto(state: &Arc<AppState>, device: &DeviceRow) -> DeviceDto {
         id: device.id.clone(),
         name: device.name.clone(),
         platform: device.platform.clone(),
+        public_key_fingerprint: device
+            .public_key
+            .as_deref()
+            .map(crate::crypto::public_key_fingerprint),
         public_key: device.public_key.clone(),
         online: state.registry.is_device_online(&device.id),
         created_at: iso(device.created_at),

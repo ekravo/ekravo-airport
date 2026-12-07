@@ -34,6 +34,9 @@ export AIRPORT_URL=http://127.0.0.1:8787
 TOKEN=$(curl -s "$AIRPORT_URL/api/v1/auth/register" \
   -H 'content-type: application/json' \
   -d '{"email":"you@example.com","password":"correct horse battery","displayName":"You"}' \
+  > /dev/null && curl -s "$AIRPORT_URL/api/v1/auth/login" \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"correct horse battery"}' \
   | jq -r .accessToken)
 
 CODE=$(curl -s "$AIRPORT_URL/api/v1/devices/pairing" \

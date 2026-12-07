@@ -1,8 +1,9 @@
 # HTTP API
 
-`/api/v1` is the base path for everything except the probes, `/version`, and the
-WebSocket upgrade, which are absolute paths (`/healthz`, `/readyz`, `/version`,
-`/v1/connect`). All request and response bodies are JSON.
+`/api/v1` is the base path for everything except the probes, `/version`,
+`/metrics`, and the WebSocket upgrade, which are absolute paths (`/healthz`,
+`/readyz`, `/version`, `/metrics`, `/v1/connect`). All request and response
+bodies are JSON, except `/metrics`, which is the Prometheus text exposition.
 
 Every failure — including a malformed body, an unknown route, and a wrong
 method — uses the same envelope:
@@ -30,7 +31,7 @@ Response headers:
 
 - `/api/v1` responses carry `Cache-Control: no-store`, because they can contain
   tokens or account details. Error responses carry it on every route. The probes,
-  `/version`, and `/v1/connect` do not.
+  `/version`, and `/v1/connect` do not. `/metrics` sets it itself.
 - The 30-second request timeout applies to `/api/v1` only. `/readyz` bounds
   itself to 2 seconds; the probes and `/version` have no timeout.
 - `/api/v1` bodies over `AIRPORT_MAX_FRAME_BYTES` are refused with `413
@@ -50,6 +51,7 @@ Unix seconds.
 | GET | `/healthz` | none |
 | GET | `/readyz` | none |
 | GET | `/version` | none |
+| GET | [`/metrics`](#get-metrics) | none |
 | POST | [`/api/v1/auth/register`](#post-authregister) | none |
 | POST | [`/api/v1/auth/login`](#post-authlogin) | none |
 | POST | [`/api/v1/auth/refresh`](#post-authrefresh) | none |
@@ -74,7 +76,8 @@ Every example below uses these shell variables. `jq` is required.
 ```bash
 export BASE_URL=http://127.0.0.1:8787
 
-# First account on a fresh instance; 409 if it already exists.
+# Create the account if it is missing; the answer is the same whether or not it
+# already existed. Sign in afterwards to get a session.
 curl -s -X POST "$BASE_URL/api/v1/auth/register" \
   -H 'content-type: application/json' \
   -d '{"email":"you@example.com","password":"at least 10 characters","displayName":"You"}'
@@ -87,7 +90,8 @@ export TOKEN=$(curl -s -X POST "$BASE_URL/api/v1/auth/login" \
 curl -s "$BASE_URL/api/v1/me" -H "authorization: Bearer $TOKEN"
 ```
 
-`register` and `login` return the same shape, so either can fill `$TOKEN`:
+`register` always answers `202` with a fixed body, so it never reveals whether
+an address is already taken; `login` is what returns the session:
 
 ```json
 {
@@ -138,6 +142,37 @@ traffic, not restart the process.
 { "name": "ekravo-airport", "version": "0.1.0", "protocolVersion": 1 }
 ```
 
+### `GET /metrics`
+
+`200`, `Content-Type: text/plain; version=0.0.4; charset=utf-8`: the Prometheus
+text exposition format, rendered on scrape from atomics in `AppState`.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `airport_connections_active` | gauge | Registered WebSocket connections |
+| `airport_connections_opened_total` | counter | Sockets accepted since start |
+| `airport_connections_closed_total` | counter | Sockets whose task ended since start |
+| `airport_queue_depth` | gauge | Mailbox rows not yet acknowledged |
+| `airport_ack_latency_seconds` | histogram | Seconds from mailbox insert to ack (buckets 0.1 s … 1 h, plus `+Inf`) |
+| `airport_acks_applied_total` | counter | Acknowledgements applied to a mailbox row |
+| `airport_hello_rejected_total` | counter | `hello` frames refused for not repeating the registered public key |
+| `airport_dead_letters_total` | counter | Unacked messages moved to `dead_letter` by the retention sweep |
+| `airport_uptime_seconds` | gauge | Seconds since the process started |
+| `airport_metrics_scrape_errors_total` | counter | Scrapes that could not read a series they report |
+
+**No authentication.** Airport has no operator-only route and therefore no
+operator credential to gate this with, and a new shared secret would have to be
+distributed to every scraper. The series are aggregate counts and timings: no
+message content, no account, device, or connection identifiers, so cardinality
+is constant. Operators must expose the listener only to the scraper (loopback or
+a private network); the endpoint is safe to scrape but is not intended for the
+public listener. Revisit this if a series with account-level labels is added.
+
+`airport_queue_depth` is a table read (`COUNT(*) … WHERE acked_at IS NULL`,
+covered by the `messages_pending` partial index) rather than a maintained
+counter: the retention sweep, grant revocation, and message TTL all delete rows
+without going through the delivery path, so a counter would drift.
+
 ## Accounts
 
 ### `POST /auth/register`
@@ -151,7 +186,17 @@ No authentication. The first account is always allowed, even with
 | `password` | string | yes | 10–256 characters |
 | `displayName` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
 
-Response `201`: the auth response shown above.
+Response `202`: a fixed acknowledgement, identical for a new address and for one
+that is already registered:
+
+```json
+{ "status": "accepted", "message": "registration received; sign in with your email and password to continue" }
+```
+
+No session is issued. `register` is therefore not an account-enumeration oracle:
+the status, the body, and the Argon2id work are the same either way. Call
+[`login`](#post-authlogin) to obtain an access token. A duplicate registration
+leaves the stored password hash untouched.
 
 Errors:
 
@@ -159,7 +204,6 @@ Errors:
 | --- | --- |
 | 400 | Invalid email or password length |
 | 403 | Registration is closed and an account already exists |
-| 409 | Email already registered |
 | 429 | Over the per-IP or per-email attempt budget |
 
 ```bash

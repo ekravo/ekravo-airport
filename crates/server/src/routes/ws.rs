@@ -21,6 +21,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::auth::sha256_hex;
+use crate::crypto::public_key_fingerprint;
 use crate::error::ApiError;
 use crate::ratelimit::TokenBucket;
 use crate::registry::ConnHandle;
@@ -148,6 +149,11 @@ async fn run_socket(
         return;
     };
 
+    // Counted here rather than at the HTTP upgrade: this is the point where the
+    // socket holds an account slot and will be registered, so the counter and
+    // the `airport_connections_active` gauge move together.
+    state.metrics.connection_opened();
+
     let connection_id = new_id("conn");
     let device_id = ticket.device_id.clone();
     let device_name = device.as_ref().map(|device| device.name.clone());
@@ -219,7 +225,16 @@ async fn run_socket(
         broadcast_presence(&state, &ticket.user_id, device_id, PresenceStatus::Online);
         // The initial replay legitimately starts at zero: it re-sends every
         // unacknowledged row, including rows delivered on a previous socket.
-        high_water = replay_mailbox(&state, device_id, &tx, None, state.config.replay_batch).await;
+        let fingerprint = recipient_fingerprint(&handle);
+        high_water = replay_mailbox(
+            &state,
+            device_id,
+            &tx,
+            None,
+            state.config.replay_batch,
+            fingerprint.as_deref(),
+        )
+        .await;
     }
 
     tracing::info!(
@@ -346,6 +361,7 @@ struct UnregisterOnDrop {
 impl Drop for UnregisterOnDrop {
     fn drop(&mut self) {
         self.state.registry.unregister(&self.connection_id);
+        self.state.metrics.connection_closed();
         tracing::info!(connection_id = %self.connection_id, "connection closed");
 
         let Some(device_id) = self.device_id.clone() else {
@@ -459,6 +475,7 @@ async fn handle_text(
             // docs/security.md ("Key changes").
             if let Some(registered) = handle.registered_public_key() {
                 if hello.public_key.as_deref() != Some(registered.as_str()) {
+                    state.metrics.hello_rejected();
                     tracing::warn!(
                         device_id = ?handle.device_id,
                         connection_id = %handle.connection_id,
@@ -524,6 +541,11 @@ async fn handle_ack(
     match acknowledged {
         Ok(Some(row)) => {
             released = true;
+            // Ack latency is measured from the mailbox row's insert time, so it
+            // spans the whole wait: a live device answers in milliseconds, a
+            // device that reconnects tomorrow reports hours.
+            let waited = (now_secs() - row.created_at).max(0) as u64;
+            state.metrics.record_ack(Duration::from_secs(waited));
             if let Some(sender_connection) = &row.sender_connection_id {
                 let frame = DeliveredFrame::new(row.id.clone(), row.msg_id.clone(), now_secs());
                 if let Ok(text) = encode_frame(&frame) {
@@ -562,7 +584,16 @@ async fn handle_ack(
     // not folded into the mark, because a live message can arrive out of order
     // and advancing past a gap would skip the earlier row permanently.
     if released {
-        *high_water = replay_mailbox(state, device_id, &handle.tx, Some(*high_water), 1).await;
+        let fingerprint = recipient_fingerprint(handle);
+        *high_water = replay_mailbox(
+            state,
+            device_id,
+            &handle.tx,
+            Some(*high_water),
+            1,
+            fingerprint.as_deref(),
+        )
+        .await;
     }
 }
 
@@ -611,13 +642,28 @@ async fn route_message(
 }
 
 fn origin_of(handle: &ConnHandle) -> MessageOrigin {
+    let public_key = handle.public_key();
     MessageOrigin {
         user_id: handle.user_id.clone(),
         device_id: handle.device_id.clone(),
         device_name: handle.device_name.clone(),
         connection_id: handle.connection_id.clone(),
-        public_key: handle.public_key(),
+        fingerprint: public_key.as_deref().map(public_key_fingerprint),
+        public_key,
     }
+}
+
+/// Fingerprint of the long-term key this device registered.
+///
+/// Every delivery to the device carries it as `recipientFingerprint`, so the
+/// device can confirm the ciphertext was sealed to the key it actually holds
+/// rather than to one the relay invented.
+fn recipient_fingerprint(handle: &ConnHandle) -> Option<String> {
+    handle
+        .registered_public_key()
+        .or_else(|| handle.public_key())
+        .as_deref()
+        .map(public_key_fingerprint)
 }
 
 fn sender_key(handle: &ConnHandle) -> String {
@@ -681,6 +727,9 @@ async fn route_to_device(
     let delivery_id = new_id("msg");
     let key = sender_key(origin);
     let sender_public_key = origin.public_key();
+    // The recipient key comes from the device row, not from the sender's
+    // request: the row holds the key the device proved it holds at `hello`.
+    let recipient_fingerprint = device.public_key.as_deref().map(public_key_fingerprint);
 
     // Validate the outbound frame before writing the mailbox row. `seq` is a
     // placeholder one digit wider than any real sequence, so an encoded frame
@@ -697,6 +746,7 @@ async fn route_to_device(
         message.payload.clone(),
         message.content_type,
         message.enc.clone(),
+        recipient_fingerprint.clone(),
         message.reply_to.clone(),
         now,
         expires_at,
@@ -746,7 +796,11 @@ async fn route_to_device(
         }
         InsertOutcome::Inserted(row) => {
             let mut status = ReceiptStatus::Queued;
-            if let Some(frame) = relayed_from_row(&row, origin.device_name.as_deref()) {
+            if let Some(frame) = relayed_from_row(
+                &row,
+                origin.device_name.as_deref(),
+                recipient_fingerprint.as_deref(),
+            ) {
                 if let Ok(text) = encode_frame(&frame) {
                     if state.registry.send_device(&device.id, &text) {
                         let _ = store::mark_delivered(&state.pool, &row.id).await;
@@ -819,6 +873,10 @@ async fn route_to_connection(
         ));
     }
 
+    let recipient_fingerprint = target
+        .public_key()
+        .as_deref()
+        .map(public_key_fingerprint);
     let frame = RelayedMessage::new(
         new_id("msg"),
         message.msg_id.clone(),
@@ -828,6 +886,7 @@ async fn route_to_connection(
         message.payload,
         message.content_type,
         message.enc,
+        recipient_fingerprint,
         message.reply_to,
         now,
         None,
@@ -878,6 +937,8 @@ async fn route_to_user(
         message.payload,
         message.content_type,
         message.enc,
+        // A broadcast has no single recipient key to fingerprint.
+        None,
         message.reply_to,
         now,
         None,
@@ -927,7 +988,11 @@ fn content_type_of(value: &str) -> ContentType {
 
 /// Rebuild a stored message. `None` means the encryption header is unreadable,
 /// in which case the message is skipped rather than delivered as plaintext.
-fn relayed_from_row(row: &MessageRow, sender_device_name: Option<&str>) -> Option<RelayedMessage> {
+fn relayed_from_row(
+    row: &MessageRow,
+    sender_device_name: Option<&str>,
+    recipient_fingerprint: Option<&str>,
+) -> Option<RelayedMessage> {
     let enc: Option<Encryption> = match &row.enc {
         Some(raw) => Some(serde_json::from_str(raw).ok()?),
         None => None,
@@ -941,12 +1006,14 @@ fn relayed_from_row(row: &MessageRow, sender_device_name: Option<&str>) -> Optio
             device_id: row.sender_device_id.clone(),
             device_name: sender_device_name.map(str::to_string),
             connection_id: row.sender_connection_id.clone().unwrap_or_default(),
+            fingerprint: row.sender_public_key.as_deref().map(public_key_fingerprint),
             public_key: row.sender_public_key.clone(),
         },
         row.event.clone(),
         row.payload.clone(),
         content_type_of(&row.content_type),
         enc,
+        recipient_fingerprint.map(str::to_string),
         row.reply_to.clone(),
         row.created_at,
         row.expires_at,
@@ -963,6 +1030,7 @@ async fn replay_mailbox(
     tx: &mpsc::Sender<String>,
     after_seq: Option<i64>,
     limit: i64,
+    recipient_fingerprint: Option<&str>,
 ) -> i64 {
     let mut high_water = after_seq.unwrap_or(0);
     let rows = match after_seq {
@@ -980,7 +1048,7 @@ async fn replay_mailbox(
         tracing::info!(device_id = %device_id, pending = rows.len(), "replaying the mailbox");
     }
     for row in rows {
-        let Some(frame) = relayed_from_row(&row, None) else {
+        let Some(frame) = relayed_from_row(&row, None, recipient_fingerprint) else {
             tracing::error!(message_id = %row.id, "stored message has an unreadable encryption header");
             high_water = high_water.max(row.seq);
             continue;
@@ -1093,6 +1161,8 @@ mod tests {
         )
         .await;
         assert_eq!(flow, Flow::Halt);
+        // `/metrics` reports this as `airport_hello_rejected_total`.
+        assert_eq!(state.metrics.hellos_rejected(), 1);
         let frame: serde_json::Value =
             serde_json::from_str(&rx.try_recv().expect("error frame")).expect("json");
         assert_eq!(frame["type"], "error");

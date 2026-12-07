@@ -6,6 +6,7 @@
 
 mod config;
 mod crypto;
+mod pins;
 mod tls;
 
 use std::collections::HashSet;
@@ -28,6 +29,7 @@ use airport_protocol::{ContentType, Encryption, E2EE_ALG, PROTOCOL_VERSION};
 
 use crate::config::DeviceConfig;
 use crate::crypto::DeviceKeys;
+use crate::pins::VerifiedPeer;
 
 #[derive(Parser)]
 #[command(
@@ -153,10 +155,17 @@ async fn pair(
         credential: paired.credential,
         private_key: keys.secret_b64(),
         public_key: keys.public_b64().to_string(),
+        // A fresh pairing starts with no pins: this is the only way to accept a
+        // peer key that changed, because `logout` is what removes the old pins.
+        peer_keys: Default::default(),
     }
     .save()?;
 
     println!("Paired as {} ({}).", paired.device.name, paired.device.id);
+    println!(
+        "This device's key fingerprint is {}.",
+        pins::fingerprint(keys.public_b64())
+    );
     println!("Start the tunnel with `airport-device run`.");
     Ok(())
 }
@@ -176,7 +185,12 @@ fn status() -> Result<()> {
     println!("server:      {}", config.server);
     println!("device:      {} ({})", config.device_name, config.device_id);
     println!("public key:  {}…", public_key_preview(&config.public_key));
+    println!(
+        "fingerprint: {}",
+        pins::fingerprint(&config.public_key)
+    );
     println!("credential:  stored");
+    println!("pinned peers: {}", config.peer_keys.len());
     Ok(())
 }
 
@@ -464,7 +478,7 @@ async fn close_socket(socket: &mut Socket) {
 }
 
 async fn run(server_override: Option<String>, ca_cert: Option<PathBuf>) -> Result<()> {
-    let config = DeviceConfig::load()?;
+    let mut config = DeviceConfig::load()?;
     let server = server_override.unwrap_or_else(|| config.server.clone());
     let keys = DeviceKeys::from_secret_b64(&config.private_key)?;
     let ca_cert = ca_cert.as_deref();
@@ -495,7 +509,7 @@ async fn run(server_override: Option<String>, ca_cert: Option<PathBuf>) -> Resul
 
     loop {
         let started = Instant::now();
-        let ended = session(&server, &config, &keys, ca_cert, &mut dedupe, &mut stop).await;
+        let ended = session(&server, &mut config, &keys, ca_cert, &mut dedupe, &mut stop).await;
         match ended {
             Ok(SessionEnd::Shutdown) => {
                 println!("\nStopping.");
@@ -542,7 +556,7 @@ async fn run(server_override: Option<String>, ca_cert: Option<PathBuf>) -> Resul
 
 async fn session(
     server: &str,
-    config: &DeviceConfig,
+    config: &mut DeviceConfig,
     keys: &DeviceKeys,
     ca_cert: Option<&std::path::Path>,
     dedupe: &mut Dedupe,
@@ -699,7 +713,7 @@ fn dial_url(ticket: &TicketResponse, ws_base: &str) -> Result<String> {
 /// which closes the socket.
 async fn drive(
     socket: &mut Socket,
-    config: &DeviceConfig,
+    config: &mut DeviceConfig,
     keys: &DeviceKeys,
     dedupe: &mut Dedupe,
     stop: &mut watch::Receiver<bool>,
@@ -763,7 +777,7 @@ async fn drive(
                                 );
                             }
                             Some("msg") => {
-                                match handle_message(socket, &frame, keys, dedupe).await {
+                                match handle_message(socket, &frame, keys, dedupe, config).await {
                                     Ok(()) => {}
                                     // A frame this client cannot read is not a
                                     // reason to drop a healthy tunnel: report it
@@ -859,8 +873,12 @@ fn decode_payload(
 }
 
 /// Build the `echo.reply` for a frame, if the sender is still reachable.
+///
+/// `peer_key` is the key that already matched the pin; `from.publicKey` is never
+/// used directly, because the relay chooses it.
 fn build_reply(
     frame: &Value,
+    peer_key: Option<&str>,
     msg_id: &str,
     plaintext: &[u8],
     plain_type: ContentType,
@@ -880,7 +898,7 @@ fn build_reply(
         "replyTo": msg_id,
     });
 
-    match frame["from"]["publicKey"].as_str() {
+    match peer_key {
         Some(public_key) if !public_key.is_empty() => {
             let sealed =
                 crypto::seal(public_key, plaintext, &reply_id, reply_event).map_err(|error| {
@@ -910,11 +928,72 @@ fn build_reply(
     Ok(Some(reply))
 }
 
+/// The peer identity a relayed frame claims: `(peerId, publicKey, fingerprint)`.
+///
+/// A device is identified by its device id, which is stable across reconnects. A
+/// client connection has no device id, so its connection id is used; that pin
+/// only covers one session, but it still catches a key swapped mid-session.
+fn peer_identity(frame: &Value) -> Option<(String, String, Option<String>)> {
+    let public_key = frame["from"]["publicKey"]
+        .as_str()
+        .filter(|key| !key.is_empty())?;
+    let peer_id = frame["from"]["deviceId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            frame["from"]["connectionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+        })?;
+    Some((
+        peer_id.to_string(),
+        public_key.to_string(),
+        frame["from"]["fingerprint"].as_str().map(str::to_string),
+    ))
+}
+
+/// Check the sender's key against the pin store, pinning it on first contact.
+///
+/// `None` means the peer advertised no key, which is not an error: the reply
+/// simply cannot be encrypted.
+fn verify_sender(
+    config: &mut DeviceConfig,
+    frame: &Value,
+) -> Result<Option<VerifiedPeer>, pins::PinError> {
+    let Some((peer_id, public_key, announced)) = peer_identity(frame) else {
+        return Ok(None);
+    };
+    pins::check_peer_key(
+        &mut config.peer_keys,
+        &peer_id,
+        &public_key,
+        announced.as_deref(),
+    )
+    .map(Some)
+}
+
+/// Decode a frame and prepare the reply, checking that the ciphertext was sealed
+/// to this device's own key.
+fn prepare_message(
+    frame: &Value,
+    keys: &DeviceKeys,
+    msg_id: &str,
+    event: &str,
+    peer_key: Option<&str>,
+) -> Result<(Vec<u8>, Option<Value>), MessageError> {
+    pins::check_recipient(keys.public_b64(), frame["recipientFingerprint"].as_str())
+        .map_err(|error| MessageError::Malformed(anyhow::Error::new(error)))?;
+    let (plaintext, plain_type) = decode_payload(frame, keys, msg_id, event)?;
+    let reply = build_reply(frame, peer_key, msg_id, &plaintext, plain_type)?;
+    Ok((plaintext, reply))
+}
+
 async fn handle_message(
     socket: &mut Socket,
     frame: &Value,
     keys: &DeviceKeys,
     dedupe: &mut Dedupe,
+    config: &mut DeviceConfig,
 ) -> Result<(), MessageError> {
     let Some(key) = dedupe_key(frame) else {
         return Ok(());
@@ -931,11 +1010,32 @@ async fn handle_message(
     }
 
     let event = frame["event"].as_str().unwrap_or_default().to_string();
+    // The sender's key is relay-supplied, so it is checked against the pin
+    // before anything is decrypted or encrypted with it. A changed key is
+    // refused here, and the frame stays unacked so nothing is lost silently.
+    let peer = verify_sender(config, frame).map_err(|error| {
+        // The code is what a log consumer greps for; the message explains it.
+        let code = error.code();
+        MessageError::Malformed(anyhow::Error::new(error).context(format!("refused ({code})")))
+    })?;
+    let peer_key = peer.as_ref().map(|peer| peer.public_key.clone());
+
     // Decode and build the answer *before* acknowledging: an ack retires the
     // message from the server's queue, so acknowledging a frame this client
     // cannot process would drop it neither retried nor reported.
-    let (plaintext, plain_type) = decode_payload(frame, keys, &msg_id, &event)?;
-    let reply = build_reply(frame, &msg_id, &plaintext, plain_type)?;
+    let (plaintext, reply) = match prepare_message(frame, keys, &msg_id, &event, peer_key.as_deref())
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // A pin created for a frame that never decoded is not kept: the
+            // peer has not completed a successful exchange yet, and persisting
+            // it would let a single forged frame pin a key forever.
+            if let Some(peer) = peer.as_ref().filter(|peer| peer.newly_pinned) {
+                config.peer_keys.remove(&peer.peer_id);
+            }
+            return Err(error);
+        }
+    };
 
     send_ack(socket, &msg_id, frame)
         .await
@@ -952,6 +1052,14 @@ async fn handle_message(
     // Recorded only once the reply is on the wire: a message that failed
     // half-way has to be handled again when the server redelivers it.
     dedupe.record(key);
+
+    // The pin is written after a completed exchange. Losing it on restart would
+    // let the next key change go unnoticed, so the failure is loud.
+    if peer.as_ref().map(|peer| peer.newly_pinned).unwrap_or(false) {
+        if let Err(error) = config.save() {
+            eprintln!("tunnel: warning: could not persist the pinned peer key: {error:#}");
+        }
+    }
     Ok(())
 }
 
@@ -1011,6 +1119,7 @@ mod tests {
             // The 12th character is two bytes wide: a byte slice at offset 12
             // would split it and panic.
             public_key: "AAAAAAAAAAAé".into(),
+            peer_keys: Default::default(),
         };
 
         let rendered = format!("public key:  {}…", public_key_preview(&config.public_key));
@@ -1337,5 +1446,115 @@ mod tests {
             dial_url(&ticket, "wss://airport.example.com").expect("secure"),
             "wss://proxy.example.com/v1/ws?ticket=abc"
         );
+    }
+
+    // --- Peer-key pins ------------------------------------------------------
+
+    const PEER_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+    const OTHER_KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+
+    fn config() -> DeviceConfig {
+        DeviceConfig {
+            server: "https://airport.example.com".into(),
+            device_id: "dev_1".into(),
+            device_name: "Laptop".into(),
+            credential: "airport_dev_credential_secret".into(),
+            private_key: "cHJpdmF0ZS1rZXktbWF0ZXJpYWw=".into(),
+            public_key: PEER_KEY.into(),
+            peer_keys: Default::default(),
+        }
+    }
+
+    /// A relayed frame from `device_id`, advertising `public_key`.
+    fn peer_frame(device_id: &str, public_key: &str) -> Value {
+        json!({
+            "v": 1,
+            "type": "msg",
+            "msgId": "msg_1",
+            "from": {
+                "userId": "usr_2",
+                "deviceId": device_id,
+                "connectionId": "conn_2",
+                "publicKey": public_key,
+                "fingerprint": crate::pins::fingerprint(public_key),
+            },
+            "event": "echo",
+            "contentType": "json",
+            "payload": "{\"text\":\"hi\"}",
+        })
+    }
+
+    #[test]
+    fn the_first_peer_key_is_pinned_and_reused_for_the_reply() {
+        let mut config = config();
+        let frame = peer_frame("dev_2", PEER_KEY);
+
+        let peer = verify_sender(&mut config, &frame)
+            .expect("a first-use key is accepted")
+            .expect("the frame advertises a key");
+        assert!(peer.newly_pinned);
+        assert_eq!(peer.public_key, PEER_KEY);
+        assert_eq!(
+            config.peer_keys.get("dev_2"),
+            Some(&crate::pins::fingerprint(PEER_KEY))
+        );
+
+        // The reply is sealed to the pinned key, not to a fresh `from.publicKey`.
+        let reply = build_reply(
+            &frame,
+            Some(&peer.public_key),
+            "msg_1",
+            b"hello",
+            ContentType::Json,
+        )
+        .expect("the reply is built")
+        .expect("the sender is reachable");
+        assert_eq!(reply["enc"]["alg"], E2EE_ALG);
+        assert_eq!(reply["contentType"], "binary");
+
+        // A second message from the same peer reuses the pin.
+        let again = verify_sender(&mut config, &frame)
+            .expect("a pinned key is accepted")
+            .expect("the frame advertises a key");
+        assert!(!again.newly_pinned);
+    }
+
+    #[test]
+    fn a_changed_peer_key_is_refused() {
+        let mut config = config();
+        verify_sender(&mut config, &peer_frame("dev_2", PEER_KEY)).expect("pin the first key");
+
+        let error = verify_sender(&mut config, &peer_frame("dev_2", OTHER_KEY))
+            .expect_err("a changed peer key must be refused");
+        assert_eq!(error.code(), crate::pins::PEER_KEY_CHANGED);
+        assert!(error.to_string().starts_with("peer_key_changed:"));
+        assert_eq!(
+            config.peer_keys.get("dev_2"),
+            Some(&crate::pins::fingerprint(PEER_KEY)),
+            "the refused key must not replace the pin"
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_peer_key_is_left_unpinned() {
+        let mut config = config();
+        let mut frame = peer_frame("dev_2", PEER_KEY);
+        frame["from"] = json!({ "userId": "usr_2", "connectionId": "conn_2" });
+
+        assert!(verify_sender(&mut config, &frame)
+            .expect("no key is not an error")
+            .is_none());
+        assert!(config.peer_keys.is_empty());
+    }
+
+    #[test]
+    fn a_frame_sealed_to_another_device_key_is_refused() {
+        let keys = DeviceKeys::generate();
+        let mut frame = peer_frame("dev_2", PEER_KEY);
+        frame["recipientFingerprint"] = json!(crate::pins::fingerprint(OTHER_KEY));
+
+        let error = prepare_message(&frame, &keys, "msg_1", "echo", Some(PEER_KEY))
+            .expect_err("a foreign recipient key is refused");
+        assert!(format!("{error:?}").contains("recipient_key_mismatch"));
     }
 }

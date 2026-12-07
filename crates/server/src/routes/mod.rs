@@ -16,6 +16,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::error::ApiError;
+use crate::metrics;
 use crate::state::AppState;
 
 /// Upper bound on a single HTTP API request, from headers through body and the
@@ -81,6 +82,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/version", get(health::version))
+        // Unauthenticated on purpose: the series are aggregate counts with no
+        // account identifiers or message content, and Airport has no operator
+        // credential to gate them with. Operators must keep the listener off
+        // the public internet. See `crate::metrics`.
+        .route("/metrics", get(metrics::expose))
         .nest("/api/v1", api)
         .route("/v1/connect", get(ws::connect));
 

@@ -67,12 +67,17 @@ curl -s http://127.0.0.1:8787/healthz
 ## 4. Create the first account
 
 This works even when registration is closed, so a fresh instance is never locked
-out. The response carries `accessToken` at the top level; `jq` pulls it out:
+out. `register` answers the same generic `202` whether or not the address was
+free (it is not an enumeration oracle), so the session comes from `login`:
 
 ```bash
-TOKEN=$(curl -s http://127.0.0.1:8787/api/v1/auth/register \
+curl -s http://127.0.0.1:8787/api/v1/auth/register \
   -H 'content-type: application/json' \
-  -d '{"email":"you@example.com","password":"correct horse battery","displayName":"You"}' \
+  -d '{"email":"you@example.com","password":"correct horse battery","displayName":"You"}'
+
+TOKEN=$(curl -s http://127.0.0.1:8787/api/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"correct horse battery"}' \
   | jq -r .accessToken)
 ```
 
@@ -155,8 +160,9 @@ Airport can terminate TLS itself; the CA, certificate, env file, and
 ## It works if...
 
 - `curl -s http://127.0.0.1:8787/healthz` returns a status payload.
-- `POST /api/v1/auth/register` returned an `accessToken` and `$TOKEN` is not
-  empty or `null`.
+- `POST /api/v1/auth/register` returned `{"status":"accepted"}` and
+  `POST /api/v1/auth/login` returned an `accessToken`, so `$TOKEN` is not empty
+  or `null`.
 - `airport-device pair` printed `Paired as Laptop (dev_...)`.
 - `airport-device run` stays connected and logs the incoming `echo` request.
 - `node examples/node-echo.mjs` prints the `echo.reply` it received back.

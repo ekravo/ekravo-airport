@@ -41,6 +41,11 @@ export interface MessageOrigin {
   deviceName?: string;
   connectionId: string;
   publicKey?: string;
+  /**
+   * Fingerprint of `publicKey`. A convenience for display: the local pin, not
+   * this value, decides whether the key is trusted.
+   */
+  fingerprint?: string;
 }
 
 export interface IncomingMessage {
@@ -54,6 +59,11 @@ export interface IncomingMessage {
   payload: string;
   contentType: ContentType;
   enc?: EncryptionHeader;
+  /**
+   * Fingerprint of the key this ciphertext was addressed to. A mismatch with
+   * this client's own fingerprint means it was sealed to a foreign key.
+   */
+  recipientFingerprint?: string;
   replyTo?: string;
   createdAt: number;
   expiresAt?: number;
@@ -134,6 +144,8 @@ export interface Device {
   name: string;
   platform?: string;
   publicKey?: string;
+  /** Fingerprint of `publicKey`, for comparing with the device itself. */
+  publicKeyFingerprint?: string;
   online: boolean;
   createdAt: string;
   lastSeenAt?: string;

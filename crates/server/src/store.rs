@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use sqlx::SqlitePool;
 
 use crate::error::{is_unique_violation, ApiError};
@@ -971,6 +973,18 @@ pub async fn pending_messages(
     .await
 }
 
+/// How many mailbox rows are still unacknowledged, across every device.
+///
+/// This is the `/metrics` queue depth. It is a table read rather than a
+/// maintained counter because the sweep, grant revocation, and message TTL all
+/// delete rows without going through the delivery path; a counter would drift.
+/// The partial index `messages_pending` covers exactly this predicate.
+pub async fn pending_message_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE acked_at IS NULL")
+        .fetch_one(pool)
+        .await
+}
+
 /// Like [`pending_messages`], but only rows newer than the caller's high-water
 /// mark. The acknowledgement path uses this so it never re-sends a row that is
 /// already in flight on the same socket.
@@ -1044,26 +1058,127 @@ pub async fn ack_message_by_msg_id(
 /// stalls every `BEGIN IMMEDIATE` mailbox insert behind it.
 const CLEANUP_BATCH: i64 = 500;
 
+/// `dead_letter.reason` for a message that fell out of retention while still
+/// unacknowledged. Stored verbatim so a later eviction policy can be told apart
+/// from this one.
+pub const DEAD_LETTER_RETENTION_UNACKED: &str = "retention_unacked";
+
+/// Copy the unacked rows a retention batch is about to drop.
+///
+/// The `ORDER BY id` window is the same one the `DELETE` below uses, and both
+/// run inside one transaction, so the delete can never remove an unacked row
+/// that this statement did not copy first. `INSERT OR REPLACE` keeps a retried
+/// batch idempotent instead of aborting on the primary key.
+const DEAD_LETTER_BATCH: &str = r#"
+INSERT OR REPLACE INTO dead_letter (
+    id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
+    sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
+    enc, reply_to, created_at, expires_at, delivered_at, acked_at, dropped_at, reason
+)
+SELECT
+    id, target_device_id, seq, sender_key, sender_user_id, sender_device_id,
+    sender_connection_id, sender_public_key, msg_id, event, content_type, payload,
+    enc, reply_to, created_at, expires_at, delivered_at, acked_at, ?, ?
+FROM messages
+WHERE acked_at IS NULL AND created_at < ?
+ORDER BY id
+LIMIT ?
+"#;
+
+/// Delete one retention batch. Acked and dead-lettered rows both go; unacked
+/// rows are copied by [`DEAD_LETTER_BATCH`] first, in the same transaction.
+const EXPIRE_BATCH: &str = r#"
+DELETE FROM messages WHERE id IN (
+    SELECT id FROM messages WHERE created_at < ? ORDER BY id LIMIT ?
+)
+"#;
+
+/// Process-wide retention counters, shared through [`crate::state::AppState`].
+///
+/// The dead-letter count is monotonic for the lifetime of the process, so
+/// `/metrics` and the cleanup `WARN` can report it even when nobody is watching
+/// the debug log. It is deliberately not persisted: the dead-letter table is
+/// the durable record, and the counter answers "is this happening right now".
+#[derive(Debug, Default)]
+pub struct RetentionCounters {
+    dead_letters: AtomicU64,
+}
+
+impl RetentionCounters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Messages moved from `messages` to `dead_letter` since start.
+    pub fn dead_letters(&self) -> u64 {
+        self.dead_letters.load(Ordering::Relaxed)
+    }
+
+    /// Record a committed batch and return the new total.
+    fn record_dead_letters(&self, count: u64) -> u64 {
+        self.dead_letters.fetch_add(count, Ordering::Relaxed) + count
+    }
+}
+
 /// Drop old rows that no longer serve delivery, idempotency, or revocation.
-pub async fn cleanup(pool: &SqlitePool, retention_secs: i64) -> Result<(), sqlx::Error> {
+///
+/// Unacked mail is never destroyed silently: any row past the retention cutoff
+/// that a device never acknowledged is copied into `dead_letter` first, then
+/// removed, and the shared [`RetentionCounters`] plus a `WARN` record how many
+/// were preserved.
+pub async fn cleanup(
+    pool: &SqlitePool,
+    retention_secs: i64,
+    counters: &RetentionCounters,
+) -> Result<(), sqlx::Error> {
     let cutoff = now_secs() - retention_secs;
+    let dropped_at = now_secs();
+    let mut dead_lettered = 0u64;
     loop {
-        let deleted = sqlx::query(
-            "DELETE FROM messages WHERE id IN (
-                 SELECT id FROM messages WHERE created_at < ? LIMIT ?
-             )",
-        )
-        .bind(cutoff)
-        .bind(CLEANUP_BATCH)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        tracing::debug!(rows_affected = deleted, "retention cleanup batch");
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let moved = sqlx::query(DEAD_LETTER_BATCH)
+            .bind(dropped_at)
+            .bind(DEAD_LETTER_RETENTION_UNACKED)
+            .bind(cutoff)
+            .bind(CLEANUP_BATCH)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        let deleted = sqlx::query(EXPIRE_BATCH)
+            .bind(cutoff)
+            .bind(CLEANUP_BATCH)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        tx.commit().await?;
+
+        if moved > 0 {
+            // Counted after the commit: a rolled-back batch preserved nothing.
+            dead_lettered += moved;
+            counters.record_dead_letters(moved);
+        }
+        tracing::debug!(
+            rows_affected = deleted,
+            dead_lettered = moved,
+            "retention cleanup batch"
+        );
         if deleted < CLEANUP_BATCH as u64 {
             break;
         }
         // Let queued inserts take the write lock between batches.
         tokio::task::yield_now().await;
+    }
+    if dead_lettered > 0 {
+        tracing::warn!(
+            dead_lettered,
+            dead_letters_total = counters.dead_letters(),
+            retention_secs,
+            cutoff,
+            "unacked messages reached the retention cutoff and were moved to the dead-letter table"
+        );
     }
     sqlx::query("DELETE FROM pairing_codes WHERE expires_at < ?")
         .bind(now_secs() - 3600)
