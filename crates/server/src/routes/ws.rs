@@ -719,6 +719,23 @@ fn workload_of(handle: &ConnHandle) -> String {
     }
 }
 
+/// The `(device, grantee)` pair whose grant bounds a cross-account live
+/// delivery, in either direction.
+///
+/// A device replying to a grantee's client connection is bounded by the grant
+/// on the sending device for that grantee. A grantee's client sending straight
+/// to a live device connection (instead of through the mailbox) is bounded by
+/// the grant on the target device for the sending user. Client-to-client
+/// sends across accounts have no device to bind a grant to, so they stay
+/// forbidden.
+fn grant_context<'a>(origin: &'a ConnHandle, target: &'a ConnHandle) -> Option<(&'a str, &'a str)> {
+    match (&origin.device_id, &target.device_id) {
+        (Some(device_id), _) => Some((device_id.as_str(), target.user_id.as_str())),
+        (None, Some(device_id)) => Some((device_id.as_str(), origin.user_id.as_str())),
+        (None, None) => None,
+    }
+}
+
 /// Map a grant authorization failure to the frame the peer receives. Expired
 /// and audience-bound grants are distinct codes so a client can refresh the
 /// share instead of treating it as a permanent `forbidden`.
@@ -938,13 +955,13 @@ async fn route_to_connection(
             ErrorCode::OwnerMismatch,
             "the target connection belongs to another owner".to_string(),
         ));
-    } else if let Some(device_id) = &origin.device_id {
+    } else if let Some((device_id, grantee_user_id)) = grant_context(origin, &target) {
         // Cross-account delivery to a live connection is bounded by the same
         // grant that bounds a mailbox delivery. Checking only that a grant
         // exists let a device reply with any event, including ones the owner
         // never shared.
         let workload = workload_of(origin);
-        let grant = store::active_grant(&state.pool, device_id, &target.user_id, Some(&workload))
+        let grant = store::active_grant(&state.pool, device_id, grantee_user_id, Some(&workload))
             .await
             .map_err(grant_error)?;
         match grant {
