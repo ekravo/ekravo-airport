@@ -673,6 +673,37 @@ fn sender_key(handle: &ConnHandle) -> String {
     }
 }
 
+/// Identity that a grant's `workload`/`audience` binding is matched against.
+///
+/// A device connection is identified by its `deviceId`; a browser client has no
+/// device, so it is identified by `user:<id>`. Keeping the two forms distinct
+/// means a grant pinned to one of a grantee's devices cannot be exercised by a
+/// browser session (or by another device) that happens to share the account.
+fn workload_of(handle: &ConnHandle) -> String {
+    match (&handle.kind, &handle.device_id) {
+        (ConnectionKind::Device, Some(device_id)) => device_id.clone(),
+        _ => format!("user:{}", handle.user_id),
+    }
+}
+
+/// Map a grant authorization failure to the frame the peer receives. Expired
+/// and audience-bound grants are distinct codes so a client can refresh the
+/// share instead of treating it as a permanent `forbidden`.
+fn grant_error(error: StoreError) -> (ErrorCode, String) {
+    match error {
+        StoreError::GrantExpired => (
+            ErrorCode::GrantExpired,
+            "the grant has expired".to_string(),
+        ),
+        StoreError::GrantAudienceMismatch => (
+            ErrorCode::GrantAudienceMismatch,
+            "the grant is bound to a different workload".to_string(),
+        ),
+        StoreError::Sqlx(error) => db_error(error),
+        StoreError::MailboxFull | StoreError::DeviceUnavailable => internal(),
+    }
+}
+
 async fn route_to_device(
     state: &Arc<AppState>,
     origin: &Arc<ConnHandle>,
@@ -691,15 +722,17 @@ async fn route_to_device(
         })?;
 
     if device.user_id != origin.user_id {
-        let grant = store::active_grant(&state.pool, &device.id, &origin.user_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| {
-                (
-                    ErrorCode::Forbidden,
-                    "you do not have access to this device".to_string(),
-                )
-            })?;
+        let workload = workload_of(origin);
+        let grant =
+            store::active_grant(&state.pool, &device.id, &origin.user_id, Some(&workload))
+                .await
+                .map_err(grant_error)?
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::Forbidden,
+                        "you do not have access to this device".to_string(),
+                    )
+                })?;
         let patterns: Vec<String> = serde_json::from_str(&grant.allowed_events).unwrap_or_default();
         if !event_allowed(&patterns, &message.event) {
             return Err((
@@ -786,6 +819,10 @@ async fn route_to_device(
             ErrorCode::RecipientUnavailable,
             "the target device is not available".to_string(),
         ),
+        // An insert cannot produce these, but the mapping stays exhaustive so
+        // a future StoreError variant is a compile error instead of a silent
+        // `internal`.
+        StoreError::GrantExpired | StoreError::GrantAudienceMismatch => grant_error(error),
         StoreError::Sqlx(error) => db_error(error),
     })?;
 
@@ -852,9 +889,10 @@ async fn route_to_connection(
         // grant that bounds a mailbox delivery. Checking only that a grant
         // exists let a device reply with any event, including ones the owner
         // never shared.
-        let grant = store::active_grant(&state.pool, device_id, &target.user_id)
+        let workload = workload_of(origin);
+        let grant = store::active_grant(&state.pool, device_id, &target.user_id, Some(&workload))
             .await
-            .map_err(db_error)?;
+            .map_err(grant_error)?;
         match grant {
             Some(grant) => {
                 let patterns: Vec<String> =

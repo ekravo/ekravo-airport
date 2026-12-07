@@ -76,7 +76,7 @@ fn create_parent_directory(url: &str) -> anyhow::Result<()> {
 }
 
 /// Current schema revision, recorded in SQLite's `user_version`.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Bring the database up to `SCHEMA_VERSION`.
 ///
@@ -167,6 +167,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
+    (5, MIGRATION_V5),
 ];
 
 /// Schema version 1: the original table set. Statements are idempotent, so this
@@ -409,6 +410,30 @@ CREATE INDEX IF NOT EXISTS audit_events_device ON audit_events(device_id, create
 CREATE INDEX IF NOT EXISTS audit_events_user ON audit_events(user_id, created_at);
 "#;
 
+/// Schema version 5.
+///
+/// Grants gain a lifetime and a workload binding.
+///
+/// `expires_at` is a Unix-second deadline. `NULL` keeps the pre-v5 behaviour:
+/// the grant never expires. Existing rows are backfilled with `NULL`, so an
+/// upgrade does not retroactively shorten a share an owner already handed out.
+///
+/// `workload` and `audience` name the workload a grant is bound to. Both are
+/// nullable and independent: a non-`NULL` value is a constraint the requesting
+/// connection must satisfy, while `NULL` means "no restriction", which is what
+/// every pre-v5 row becomes. Keeping them separate lets an operator label the
+/// workload (`workload`) and, if the client presents a different audience
+/// identifier, still pin the authorization check (`audience`).
+///
+/// The partial index covers the expiry sweep; `NULL` rows are not indexed.
+const MIGRATION_V5: &str = r#"
+ALTER TABLE grants ADD COLUMN expires_at INTEGER;
+ALTER TABLE grants ADD COLUMN workload TEXT;
+ALTER TABLE grants ADD COLUMN audience TEXT;
+CREATE INDEX IF NOT EXISTS grants_expiry
+    ON grants(expires_at) WHERE expires_at IS NOT NULL;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,12 +524,12 @@ mod tests {
         let indexes: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
              ('grants_owner', 'refresh_tokens_expiry', 'pairing_codes_expiry',
-              'messages_idempotency')",
+              'messages_idempotency', 'grants_expiry')",
         )
         .fetch_all(&pool)
         .await
         .expect("indexes");
-        assert_eq!(indexes.len(), 4, "missing indexes: {indexes:?}");
+        assert_eq!(indexes.len(), 5, "missing indexes: {indexes:?}");
     }
 
     async fn version_of(pool: &SqlitePool) -> i64 {
@@ -612,6 +637,110 @@ mod tests {
                 .contains(&"new_fingerprint".to_string()),
             "a fresh database must have the audit trail"
         );
+        let grant_columns = columns_of(&pool, "grants").await;
+        for expected in ["expires_at", "workload", "audience"] {
+            assert!(
+                grant_columns.contains(&expected.to_string()),
+                "a fresh database must have grants.{expected}: {grant_columns:?}"
+            );
+        }
+    }
+
+    /// A database written by the version 4 binary: the baseline plus the v2-v4
+    /// steps, with the version marker set. Used to prove the v5 upgrade runs in
+    /// place instead of relying on `CREATE TABLE IF NOT EXISTS` to add columns.
+    async fn version_four_pool() -> SqlitePool {
+        let pool = memory_pool().await;
+        sqlx::raw_sql(BASELINE)
+            .execute(&pool)
+            .await
+            .expect("baseline schema");
+        for step in [MIGRATION_V2, MIGRATION_V3, MIGRATION_V4] {
+            sqlx::raw_sql(step)
+                .execute(&pool)
+                .await
+                .expect("migration step");
+        }
+        sqlx::query("PRAGMA user_version = 4")
+            .execute(&pool)
+            .await
+            .expect("version marker");
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_version_four_database_upgrades_in_place_and_keeps_its_grants() {
+        let pool = version_four_pool().await;
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, created_at)
+             VALUES ('usr_1', 'owner@example.com', 'hash', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("owner");
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, created_at)
+             VALUES ('usr_2', 'guest@example.com', 'hash', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("guest");
+        sqlx::query(
+            "INSERT INTO devices
+             (id, user_id, name, credential_hash, credential_prefix, created_at)
+             VALUES ('dev_1', 'usr_1', 'Shared', 'hash', 'prefix', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("device");
+        sqlx::query(
+            "INSERT INTO grants
+             (id, device_id, owner_user_id, grantee_user_id, label, allowed_events,
+              created_at, revoked_at)
+             VALUES ('grant_1', 'dev_1', 'usr_1', 'usr_2', 'legacy', '[\"*\"]', 1, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("grant");
+
+        assert_eq!(version_of(&pool).await, 4);
+        assert!(
+            !columns_of(&pool, "grants")
+                .await
+                .contains(&"expires_at".to_string()),
+            "a v4 database has no grant expiry column"
+        );
+
+        migrate(&pool).await.expect("upgrade");
+
+        assert_eq!(version_of(&pool).await, SCHEMA_VERSION);
+        let (id, label, expires_at, workload, audience): (
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT id, label, expires_at, workload, audience FROM grants WHERE id = 'grant_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("the existing grant must survive the upgrade");
+        assert_eq!(id, "grant_1");
+        assert_eq!(label, "legacy");
+        assert_eq!(
+            (expires_at, workload, audience),
+            (None, None, None),
+            "a pre-v5 grant must be backfilled as never-expiring and unbound"
+        );
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'grants_expiry'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("indexes");
+        assert_eq!(indexes, vec!["grants_expiry".to_string()]);
     }
 
     #[tokio::test]

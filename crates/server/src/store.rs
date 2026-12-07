@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use axum::http::StatusCode;
 use sqlx::SqlitePool;
 
 use crate::error::{is_unique_violation, ApiError};
@@ -69,6 +70,33 @@ pub struct GrantRow {
     pub allowed_events: String,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
+    /// Unix seconds. `None` means the grant never expires.
+    pub expires_at: Option<i64>,
+    /// Optional workload label the grant is bound to. `None` means no binding.
+    pub workload: Option<String>,
+    /// Optional audience identifier the requester must match. `None` means no
+    /// binding.
+    pub audience: Option<String>,
+}
+
+impl GrantRow {
+    /// Whether the grant's deadline has passed at `now`.
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+
+    /// Whether a request from `workload` satisfies the grant's bindings.
+    ///
+    /// Every non-`NULL` binding must match, so a grant that names both a
+    /// workload and an audience is only usable when they agree with the
+    /// requester. `None` bindings never restrict.
+    pub fn audience_matches(&self, workload: Option<&str>) -> bool {
+        let matches = |expected: Option<&str>| match expected {
+            None => true,
+            Some(expected) => workload == Some(expected),
+        };
+        matches(self.workload.as_deref()) && matches(self.audience.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -111,6 +139,10 @@ pub enum StoreError {
     MailboxFull,
     #[error("device is not available for a grant")]
     DeviceUnavailable,
+    #[error("the grant has expired")]
+    GrantExpired,
+    #[error("the grant is bound to a different workload")]
+    GrantAudienceMismatch,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
 }
@@ -120,6 +152,16 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::DeviceUnavailable => ApiError::not_found("device not found"),
             StoreError::MailboxFull => ApiError::internal("the request could not be completed"),
+            StoreError::GrantExpired => ApiError::new(
+                StatusCode::GONE,
+                "grant_expired",
+                "the grant has expired",
+            ),
+            StoreError::GrantAudienceMismatch => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "grant_audience_mismatch",
+                "the grant is bound to a different workload",
+            ),
             StoreError::Sqlx(error) => error.into(),
         }
     }
@@ -837,8 +879,9 @@ pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), Sto
     }
     sqlx::query(
         "INSERT INTO grants
-         (id, device_id, owner_user_id, grantee_user_id, label, allowed_events, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (id, device_id, owner_user_id, grantee_user_id, label, allowed_events,
+          created_at, expires_at, workload, audience)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&grant.id)
     .bind(&grant.device_id)
@@ -847,6 +890,9 @@ pub async fn create_grant(pool: &SqlitePool, grant: &GrantRow) -> Result<(), Sto
     .bind(&grant.label)
     .bind(&grant.allowed_events)
     .bind(grant.created_at)
+    .bind(grant.expires_at)
+    .bind(&grant.workload)
+    .bind(&grant.audience)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -884,19 +930,41 @@ pub async fn grant_by_id(pool: &SqlitePool, id: &str) -> Result<Option<GrantRow>
         .await
 }
 
+/// Resolve the active grant for `(device, grantee)` and authorize the
+/// requesting workload.
+///
+/// A revoked grant is absent (`Ok(None)`), exactly as before. An expired or
+/// audience-bound grant is a distinct error instead of being folded into
+/// `None`: a caller must be able to tell "you never had access" from "your
+/// access ran out" or "this grant belongs to another workload", both for the
+/// client and for the operator log.
+///
+/// Expiry is checked first so an expired grant always reports `grant_expired`
+/// even when its audience also fails to match.
 pub async fn active_grant(
     pool: &SqlitePool,
     device_id: &str,
     grantee_user_id: &str,
-) -> Result<Option<GrantRow>, sqlx::Error> {
-    sqlx::query_as::<_, GrantRow>(
+    requester_workload: Option<&str>,
+) -> Result<Option<GrantRow>, StoreError> {
+    let grant = sqlx::query_as::<_, GrantRow>(
         "SELECT * FROM grants
          WHERE device_id = ? AND grantee_user_id = ? AND revoked_at IS NULL",
     )
     .bind(device_id)
     .bind(grantee_user_id)
     .fetch_optional(pool)
-    .await
+    .await?;
+    let Some(grant) = grant else {
+        return Ok(None);
+    };
+    if grant.is_expired(now_secs()) {
+        return Err(StoreError::GrantExpired);
+    }
+    if !grant.audience_matches(requester_workload) {
+        return Err(StoreError::GrantAudienceMismatch);
+    }
+    Ok(Some(grant))
 }
 
 pub async fn revoke_grant(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {

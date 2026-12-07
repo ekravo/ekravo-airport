@@ -746,6 +746,9 @@ async fn a_repeated_revoke_does_not_drop_mail_queued_under_a_new_grant() {
         allowed_events: r#"["*"]"#.to_string(),
         created_at,
         revoked_at: None,
+        expires_at: None,
+        workload: None,
+        audience: None,
     };
 
     store::create_grant(&pool, &grant("grant_first", 1))

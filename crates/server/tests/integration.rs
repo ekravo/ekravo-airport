@@ -714,6 +714,15 @@ async fn grants_bound_cross_account_access() {
     .await;
     assert_eq!(status, 201, "{grant}");
     let grant_id = grant["id"].as_str().expect("grant id");
+    assert!(grant["expiresAt"].is_null(), "{grant}");
+    assert!(grant["workload"].is_null(), "{grant}");
+    assert!(grant["audience"].is_null(), "{grant}");
+
+    let (status, listed) = get(&server, "/api/v1/grants", Some(&owner)).await;
+    assert_eq!(status, 200);
+    assert!(listed["owned"][0]["expiresAt"].is_null(), "{listed}");
+    assert!(listed["owned"][0]["workload"].is_null(), "{listed}");
+    assert!(listed["owned"][0]["audience"].is_null(), "{listed}");
 
     send_frame(
         &mut guest_socket,
@@ -2230,6 +2239,9 @@ async fn a_grant_cannot_be_created_on_a_revoked_device() {
             allowed_events: "[\"*\"]".into(),
             created_at: 1,
             revoked_at: None,
+            expires_at: None,
+            workload: None,
+            audience: None,
         },
     )
     .await
@@ -3087,4 +3099,234 @@ async fn key_rotation_requires_authentication_and_a_valid_key() {
         list["devices"][0]["publicKey"], old_key,
         "no failed call may write"
     );
+}
+
+// --- Grant expiry and workload binding (A-14) -------------------------------
+
+/// An RFC 3339 deadline `secs` in the future, matching what the API accepts.
+fn in_seconds(secs: i64) -> String {
+    airport_server::util::iso(airport_server::util::now_secs() + secs)
+}
+
+#[tokio::test]
+async fn an_expired_grant_reports_grant_expired() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "expiry-owner@example.com").await;
+    let (guest, _) = register(&server, "expiry-guest@example.com").await;
+    let (device_id, _) = pair_device(&server, &owner, "Expiring").await;
+
+    let deadline = in_seconds(2);
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "expiry-guest@example.com",
+            "allowedEvents": ["*"],
+            "expiresAt": deadline,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(grant["expiresAt"], deadline);
+    assert!(grant["workload"].is_null());
+    assert!(grant["audience"].is_null());
+
+    let guest_ticket = ticket(&server, &guest, "client").await;
+    let mut guest_socket = connect(&server, &guest_ticket).await;
+    read_type(&mut guest_socket, "welcome").await;
+
+    send_frame(
+        &mut guest_socket,
+        message(&device_id, "before-expiry", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut guest_socket, "ack").await["status"],
+        "queued",
+        "the grant is still valid before its deadline"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    send_frame(
+        &mut guest_socket,
+        message(&device_id, "after-expiry", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    let error = read_type(&mut guest_socket, "error").await;
+    assert_eq!(error["code"], "grant_expired", "{error}");
+    assert_eq!(error["msgId"], "after-expiry");
+}
+
+#[tokio::test]
+async fn a_grant_bound_to_an_audience_rejects_another_workload() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "audience-owner@example.com").await;
+    let (guest, _) = register(&server, "audience-guest@example.com").await;
+    let (shared_device, _) = pair_device(&server, &owner, "Shared").await;
+    let (bound_device, bound_credential) = pair_device(&server, &guest, "Bound").await;
+    let (_other_device, other_credential) = pair_device(&server, &guest, "Other").await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": shared_device,
+            "granteeEmail": "audience-guest@example.com",
+            "allowedEvents": ["*"],
+            "audience": bound_device,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(grant["audience"], bound_device);
+
+    // The bound device is the workload the grant names, so it may use it.
+    let bound_ticket = ticket(&server, &bound_credential, "device").await;
+    let mut bound = connect(&server, &bound_ticket).await;
+    read_type(&mut bound, "welcome").await;
+    send_frame(
+        &mut bound,
+        message(&shared_device, "bound-ok", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(read_type(&mut bound, "ack").await["status"], "queued");
+
+    // Another device of the same grantee is a different workload.
+    let other_ticket = ticket(&server, &other_credential, "device").await;
+    let mut other = connect(&server, &other_ticket).await;
+    read_type(&mut other, "welcome").await;
+    send_frame(
+        &mut other,
+        message(&shared_device, "other-denied", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    let error = read_type(&mut other, "error").await;
+    assert_eq!(error["code"], "grant_audience_mismatch", "{error}");
+
+    // A browser session is `user:<id>`, which is not the bound device either.
+    let client_ticket = ticket(&server, &guest, "client").await;
+    let mut client = connect(&server, &client_ticket).await;
+    read_type(&mut client, "welcome").await;
+    send_frame(
+        &mut client,
+        message(&shared_device, "client-denied", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut client, "error").await["code"],
+        "grant_audience_mismatch"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_bound_to_a_workload_rejects_another_device() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "workload-owner@example.com").await;
+    let (guest, _) = register(&server, "workload-guest@example.com").await;
+    let (shared_device, _) = pair_device(&server, &owner, "Shared").await;
+    let (bound_device, bound_credential) = pair_device(&server, &guest, "Agent").await;
+    let (_other_device, other_credential) = pair_device(&server, &guest, "Laptop").await;
+
+    let (status, grant) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": shared_device,
+            "granteeEmail": "workload-guest@example.com",
+            "allowedEvents": ["*"],
+            "workload": bound_device,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 201, "{grant}");
+    assert_eq!(grant["workload"], bound_device);
+    assert!(grant["audience"].is_null());
+
+    let other_ticket = ticket(&server, &other_credential, "device").await;
+    let mut other = connect(&server, &other_ticket).await;
+    read_type(&mut other, "welcome").await;
+    send_frame(
+        &mut other,
+        message(&shared_device, "wrong-workload", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(
+        read_type(&mut other, "error").await["code"],
+        "grant_audience_mismatch"
+    );
+
+    let bound_ticket = ticket(&server, &bound_credential, "device").await;
+    let mut bound = connect(&server, &bound_ticket).await;
+    read_type(&mut bound, "welcome").await;
+    send_frame(
+        &mut bound,
+        message(&shared_device, "right-workload", "chat.send", r#"{"text":"hi"}"#),
+    )
+    .await;
+    assert_eq!(read_type(&mut bound, "ack").await["status"], "queued");
+}
+
+#[tokio::test]
+async fn grant_binding_validation_rejects_bad_expiry_and_bindings() {
+    let server = spawn().await;
+    let (owner, _) = register(&server, "binding-owner@example.com").await;
+    let (_guest, _) = register(&server, "binding-guest@example.com").await;
+    let (device_id, _) = pair_device(&server, &owner, "Validated").await;
+
+    let past = airport_server::util::iso(airport_server::util::now_secs() - 60);
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "binding-guest@example.com",
+            "allowedEvents": ["*"],
+            "expiresAt": past,
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 400, "a past deadline must be rejected: {body}");
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "binding-guest@example.com",
+            "allowedEvents": ["*"],
+            "workload": "w".repeat(129),
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(status, 400, "an over-long workload must be rejected: {body}");
+
+    let (status, body) = post(
+        &server,
+        "/api/v1/grants",
+        json!({
+            "deviceId": device_id,
+            "granteeEmail": "binding-guest@example.com",
+            "allowedEvents": ["*"],
+            "workload": "one",
+            "audience": "two",
+        }),
+        Some(&owner),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "two different bindings could never match: {body}"
+    );
+
+    // The failures above must not have created a grant.
+    let (status, list) = get(&server, "/api/v1/grants", Some(&owner)).await;
+    assert_eq!(status, 200);
+    assert!(list["owned"].as_array().expect("owned").is_empty());
 }

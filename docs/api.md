@@ -474,6 +474,9 @@ Auth: user access token. Shares one of your devices with another account.
 | `granteeEmail` | string | yes | Normalised like a login email; must be an existing account |
 | `label` | string | no | Trimmed; truncated to 80 characters; `null` when empty |
 | `allowedEvents` | string[] | yes | 1–20 patterns |
+| `expiresAt` | string | no | RFC 3339 deadline; must be in the future. Omitted or `null` means the grant never expires |
+| `workload` | string | no | Trimmed; at most 128 characters, no control characters. Binds the grant to that workload; `null` means no binding |
+| `audience` | string | no | Trimmed; same bounds as `workload`. The requesting connection must match it; `null` means no binding |
 
 Response `201`:
 
@@ -481,9 +484,19 @@ Response `201`:
 {
   "id": "grant_…", "deviceId": "dev_…", "deviceName": "Workstation",
   "granteeEmail": "friend@example.com", "label": "chat only",
-  "allowedEvents": ["chat.*"], "createdAt": "2026-01-01T00:00:00Z"
+  "allowedEvents": ["chat.*"], "createdAt": "2026-01-01T00:00:00Z",
+  "expiresAt": null, "workload": null, "audience": null
 }
 ```
+
+`expiresAt`, `workload`, and `audience` are nullable. A `null` value is the
+pre-v5 behaviour: the grant never expires and is usable from any connection of
+the grantee. When a binding is set, the requesting workload must equal it. A
+device connection is identified by its `deviceId`; a browser client by
+`user:<userId>`. An expired grant is rejected with the WebSocket error code
+`grant_expired`, and a binding mismatch with `grant_audience_mismatch`; neither
+is reported as a generic `forbidden`. If both `workload` and `audience` are set
+they must be equal, because one requester cannot match two different values.
 
 `allowedEvents` is required: omitting it (or sending `null`) is a `400`, so a
 client cannot create a full-access share by forgetting the field. Patterns: `*`,
@@ -493,7 +506,7 @@ Errors:
 
 | Status | When |
 | --- | --- |
-| 400 | Invalid email, self-grant, missing/empty `allowedEvents`, more than 20 patterns, or an invalid pattern |
+| 400 | Invalid email, self-grant, missing/empty `allowedEvents`, more than 20 patterns, an invalid pattern, a past `expiresAt`, an over-long or malformed binding, or `workload` and `audience` that differ |
 | 404 | Unknown device, a device that is not yours, or no account with that email |
 | 409 | An active grant already exists for this device and grantee |
 | 429 | Over this account's per-minute budget |
@@ -513,10 +526,12 @@ Response `200`:
 { "owned": [ … ], "received": [ … ] }
 ```
 
-Both lists carry `id`, `deviceId`, `deviceName`, `label`, `allowedEvents`, and
-`createdAt`. Owned grants also carry `granteeEmail`; received grants do not
-include the owner's email. `label` is nullable. Received grants are filtered to
-non-revoked devices, matching `GET /devices/shared`.
+Both lists carry `id`, `deviceId`, `deviceName`, `label`, `allowedEvents`,
+`createdAt`, `expiresAt`, `workload`, and `audience`. Owned grants also carry
+`granteeEmail`; received grants do not include the owner's email. `label`,
+`expiresAt`, `workload`, and `audience` are nullable; `expiresAt` is `null` for
+a grant that never expires. Received grants are filtered to non-revoked devices,
+matching `GET /devices/shared`.
 
 ### `DELETE /grants/{id}`
 
